@@ -1,0 +1,23 @@
+# macOS & Finder
+.DS_Store
+*.swp
+*~
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# Xcode
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+*.xcuserdata
+*.xcuserstate
+*.moved-aside
+
+# App Artifacts & Local Models
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.mlmodelc
