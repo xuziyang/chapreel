@@ -102,4 +102,67 @@ struct MediaImportServiceTests {
         #expect(MediaFileTypes.resumePositionMs(lastPositionMs: 59_500, durationMs: 60_000) == 0)
         #expect(MediaFileTypes.resumePositionMs(lastPositionMs: 12_000, durationMs: 0) == 12_000)
     }
+
+    @Test("Re-importing a soft-removed video restores it with existing subtitles, chapters, and summary")
+    func reimportSoftRemovedVideoPreservesSubtitlesAndAnalysis() async throws {
+        try await withTempDirectory { tempDir in
+            let db = try AppDatabase.inMemory()
+            let videoRepo = GRDBVideoRepository(database: db)
+            let subRepo = GRDBSubtitleRepository(database: db)
+            let analysisRepo = GRDBAnalysisRepository(database: db)
+            let service = MediaImportService(videoRepository: videoRepo)
+
+            let fileURL = tempDir.appendingPathComponent("talk_original.mp4")
+            try Data((0..<131_072).map { UInt8($0 & 0xFF) }).write(to: fileURL)
+
+            let imported = try await service.importVideo(url: fileURL)
+            let track = SubtitleTrack(videoId: imported.id, sourceType: .aiASR, language: "en", label: "Whisper", isActive: true)
+            let cues = [
+                SubtitleCue(trackId: track.id, seq: 1, startMs: 0, endMs: 1_500, text: "Hello world"),
+                SubtitleCue(trackId: track.id, seq: 2, startMs: 1_500, endMs: 3_000, text: "Still here")
+            ]
+            try await subRepo.saveTrack(track, cues: cues)
+            try await analysisRepo.saveSummary(VideoSummary(
+                videoId: imported.id,
+                trackId: track.id,
+                language: "zh",
+                providerId: "ollama",
+                modelName: "qwen2.5",
+                overviewMarkdown: "Summary survives removal"
+            ))
+            try await analysisRepo.upsertChapter(Chapter(
+                videoId: imported.id,
+                source: .manual,
+                seq: 1,
+                title: "Key Section",
+                startMs: 0,
+                endMs: 3_000
+            ))
+
+            try await videoRepo.setRemoved(videoId: imported.id, isRemoved: true)
+            #expect(try await videoRepo.listAll().isEmpty)
+
+            // Re-import at original path.
+            let restoredAtOriginal = try await service.importVideo(url: fileURL)
+            #expect(restoredAtOriginal.id == imported.id)
+            #expect(restoredAtOriginal.isRemoved == false)
+            #expect(try await videoRepo.listAll().map(\.id) == [imported.id])
+            #expect(try await subRepo.fetchTracks(videoId: restoredAtOriginal.id).count == 1)
+            #expect(try await subRepo.fetchCues(trackId: track.id).map(\.text) == ["Hello world", "Still here"])
+            #expect(try await analysisRepo.fetchLatestSummary(videoId: restoredAtOriginal.id)?.overviewMarkdown == "Summary survives removal")
+            #expect(try await analysisRepo.fetchChapters(videoId: restoredAtOriginal.id).map(\.title) == ["Key Section"])
+
+            // Remove again, rename file, and re-import.
+            try await videoRepo.setRemoved(videoId: imported.id, isRemoved: true)
+            let renamedURL = tempDir.appendingPathComponent("talk_reimported.mp4")
+            try FileManager.default.moveItem(at: fileURL, to: renamedURL)
+
+            let restoredRenamed = try await service.importVideo(url: renamedURL)
+            #expect(restoredRenamed.id == imported.id)
+            #expect(restoredRenamed.isRemoved == false)
+            #expect(restoredRenamed.title == "talk_reimported")
+            #expect(restoredRenamed.filePath == renamedURL.standardizedFileURL.path)
+            #expect(try await subRepo.fetchCues(trackId: track.id).map(\.text) == ["Hello world", "Still here"])
+        }
+    }
 }

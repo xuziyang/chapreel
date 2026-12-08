@@ -35,6 +35,17 @@ struct DatabaseTests {
             #expect(tables.contains("video_summaries"))
             #expect(tables.contains("chapters"))
             #expect(tables.contains("ai_jobs"))
+            #expect(tables.contains("library_folders"))
+
+            let cueColumns = try await db2.dbWriter.read { db in
+                try Row.fetchAll(db, sql: "PRAGMA table_info(subtitle_cues)").map { $0["name"] as String }
+            }
+            #expect(!cueColumns.contains("translated_text"))
+
+            let videoColumns = try await db2.dbWriter.read { db in
+                try Row.fetchAll(db, sql: "PRAGMA table_info(videos)").map { $0["name"] as String }
+            }
+            #expect(videoColumns.contains("is_removed"))
         }
     }
 
@@ -155,10 +166,9 @@ struct DatabaseTests {
         #expect(fetchedCues.last?.seq == 2_000)
 
         let firstCueId = try #require(fetchedCues.first?.id)
-        try await subRepo.updateCueText(cueId: firstCueId, text: "Edited Line 1", translatedText: "已编辑第一行")
+        try await subRepo.updateCueText(cueId: firstCueId, text: "Edited Line 1")
         let updatedCues = try await subRepo.fetchCues(trackId: track1.id)
         #expect(updatedCues.first?.text == "Edited Line 1")
-        #expect(updatedCues.first?.translatedText == "已编辑第一行")
         #expect(updatedCues.first?.isEdited == true)
 
         // Saving a second active track should deactivate the first.
@@ -303,5 +313,181 @@ struct DatabaseTests {
         #expect(retried?.retryCount == 1)
         #expect(retried?.status == .queued)
         #expect(retried?.errorMessage == nil)
+    }
+
+    @Test("Library folder repository add, dedupe by path, scan mark, and remove")
+    func libraryFolderRepositoryLifecycle() async throws {
+        let db = try AppDatabase.inMemory()
+        let folderRepo = GRDBLibraryFolderRepository(database: db)
+
+        let folder = LibraryFolder(path: "/tmp/lectures", bookmarkData: Data([1, 2, 3]))
+        try await folderRepo.add(folder)
+
+        var folders = try await folderRepo.list()
+        #expect(folders.count == 1)
+        #expect(folders.first?.path == "/tmp/lectures")
+
+        // Adding the same path again refreshes the bookmark instead of duplicating.
+        var refreshed = folder
+        refreshed.bookmarkData = Data([9, 9])
+        try await folderRepo.add(refreshed)
+        folders = try await folderRepo.list()
+        #expect(folders.count == 1)
+        #expect(folders.first?.bookmarkData == Data([9, 9]))
+
+        let scannedAt = Date(timeIntervalSince1970: 2_000)
+        try await folderRepo.markScanned(id: folder.id, at: scannedAt)
+        folders = try await folderRepo.list()
+        #expect(folders.first?.lastScannedAt == scannedAt)
+
+        try await folderRepo.remove(id: folder.id)
+        #expect(try await folderRepo.list().isEmpty)
+    }
+
+    @Test("Video repository list all, favorite toggle, and thumbnail update")
+    func videoRepositoryLibraryOperations() async throws {
+        let db = try AppDatabase.inMemory()
+        let videoRepo = GRDBVideoRepository(database: db)
+
+        let video = VideoItem(
+            contentHash: "hash-lib",
+            filePath: "/tmp/lib.mp4",
+            title: "Library Video",
+            durationMs: 60_000
+        )
+        try await videoRepo.upsert(video)
+
+        try await videoRepo.setFavorite(videoId: video.id, isFavorite: true)
+        try await videoRepo.updateThumbnail(videoId: video.id, thumbnailPath: "/tmp/thumb.jpg")
+
+        let all = try await videoRepo.listAll()
+        #expect(all.count == 1)
+        #expect(all.first?.isFavorite == true)
+        #expect(all.first?.thumbnailPath == "/tmp/thumb.jpg")
+
+        try await videoRepo.setFavorite(videoId: video.id, isFavorite: false)
+        let reverted = try await videoRepo.fetch(id: video.id)
+        #expect(reverted?.isFavorite == false)
+    }
+
+    @Test("Subtitle repository replaceAllTracks removes all old tracks and preserves video summary")
+    func subtitleRepositoryReplaceAllTracksOverwritesOldSubtitles() async throws {
+        let db = try AppDatabase.inMemory()
+        let videoRepo = GRDBVideoRepository(database: db)
+        let subRepo = GRDBSubtitleRepository(database: db)
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+
+        let video = VideoItem(contentHash: "hash-replace", filePath: "/tmp/replace.mp4", title: "Replace")
+        try await videoRepo.upsert(video)
+
+        let oldASRTrack = SubtitleTrack(videoId: video.id, sourceType: .aiASR, language: "en", label: "ASR", isActive: false)
+        try await subRepo.saveTrack(oldASRTrack, cues: [
+            SubtitleCue(trackId: oldASRTrack.id, seq: 1, startMs: 0, endMs: 1_000, text: "Old ASR line")
+        ])
+
+        let oldExtTrack = SubtitleTrack(videoId: video.id, sourceType: .external, language: "zh", label: "Old Ext", isActive: true)
+        try await subRepo.saveTrack(oldExtTrack, cues: [
+            SubtitleCue(trackId: oldExtTrack.id, seq: 1, startMs: 0, endMs: 1_000, text: "Old External line")
+        ])
+
+        let summary = VideoSummary(
+            videoId: video.id,
+            trackId: oldExtTrack.id,
+            language: "zh",
+            providerId: "ollama",
+            modelName: "qwen2.5",
+            overviewMarkdown: "Summary kept"
+        )
+        try await analysisRepo.saveSummary(summary)
+
+        let newTrack = SubtitleTrack(videoId: video.id, sourceType: .external, language: "auto", label: "imported.vtt", isActive: true)
+        let newCues = [
+            SubtitleCue(trackId: newTrack.id, seq: 1, startMs: 500, endMs: 1_500, text: "New Line 1"),
+            SubtitleCue(trackId: newTrack.id, seq: 2, startMs: 2_000, endMs: 3_000, text: "New Line 2")
+        ]
+        try await subRepo.replaceAllTracks(for: video.id, with: newTrack, cues: newCues)
+
+        let remainingTracks = try await subRepo.fetchTracks(videoId: video.id)
+        #expect(remainingTracks.count == 1)
+        #expect(remainingTracks.first?.id == newTrack.id)
+        #expect(remainingTracks.first?.isActive == true)
+
+        #expect(try await subRepo.fetchCues(trackId: oldASRTrack.id).isEmpty)
+        #expect(try await subRepo.fetchCues(trackId: oldExtTrack.id).isEmpty)
+
+        let storedNewCues = try await subRepo.fetchCues(trackId: newTrack.id)
+        #expect(storedNewCues.map(\.text) == ["New Line 1", "New Line 2"])
+        #expect(storedNewCues.map(\.seq) == [1, 2])
+
+        let fetchedSummary = try await analysisRepo.fetchLatestSummary(videoId: video.id)
+        #expect(fetchedSummary?.overviewMarkdown == "Summary kept")
+        #expect(fetchedSummary?.trackId == nil)
+    }
+
+    @Test("Soft-remove hides video from library queries while preserving subtitles, chapters, and summaries")
+    func softRemovePreservesChildDataAndRestoresCleanly() async throws {
+        let db = try AppDatabase.inMemory()
+        let videoRepo = GRDBVideoRepository(database: db)
+        let subRepo = GRDBSubtitleRepository(database: db)
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let badgeRepo = GRDBLibraryBadgeRepository(database: db)
+
+        let video = VideoItem(
+            contentHash: "hash-soft-remove",
+            filePath: "/tmp/soft.mp4",
+            title: "Soft Remove",
+            durationMs: 90_000,
+            lastPositionMs: 12_000,
+            lastPlayedAt: Date(timeIntervalSince1970: 3_000)
+        )
+        try await videoRepo.upsert(video)
+
+        let track = SubtitleTrack(videoId: video.id, sourceType: .aiASR, language: "zh", label: "ASR", isActive: true)
+        let cues = [
+            SubtitleCue(trackId: track.id, seq: 1, startMs: 0, endMs: 2_000, text: "First cue"),
+            SubtitleCue(trackId: track.id, seq: 2, startMs: 2_500, endMs: 4_000, text: "Second cue")
+        ]
+        try await subRepo.saveTrack(track, cues: cues)
+        try await analysisRepo.saveSummary(VideoSummary(
+            videoId: video.id,
+            trackId: track.id,
+            language: "zh",
+            providerId: "ollama",
+            modelName: "qwen2.5",
+            overviewMarkdown: "Preserved summary"
+        ))
+        try await analysisRepo.upsertChapter(Chapter(
+            videoId: video.id,
+            source: .manual,
+            seq: 1,
+            title: "Preserved Chapter",
+            startMs: 0,
+            endMs: 10_000
+        ))
+
+        try await videoRepo.setRemoved(videoId: video.id, isRemoved: true)
+
+        #expect(try await videoRepo.listAll().isEmpty)
+        #expect(try await videoRepo.listRecent(limit: 10).isEmpty)
+        #expect(try await badgeRepo.fetchAll().isEmpty)
+
+        let hiddenById = try #require(try await videoRepo.fetch(id: video.id))
+        let hiddenByHash = try #require(try await videoRepo.fetch(contentHash: "hash-soft-remove"))
+        #expect(hiddenById.isRemoved == true)
+        #expect(hiddenByHash.isRemoved == true)
+
+        #expect(try await subRepo.fetchTracks(videoId: video.id).count == 1)
+        #expect(try await subRepo.fetchCues(trackId: track.id).map(\.text) == ["First cue", "Second cue"])
+        #expect(try await analysisRepo.fetchLatestSummary(videoId: video.id)?.overviewMarkdown == "Preserved summary")
+        #expect(try await analysisRepo.fetchChapters(videoId: video.id).map(\.title) == ["Preserved Chapter"])
+
+        try await videoRepo.setRemoved(videoId: video.id, isRemoved: false)
+
+        #expect(try await videoRepo.listAll().map(\.id) == [video.id])
+        #expect(try await videoRepo.listRecent(limit: 10).map(\.id) == [video.id])
+        let badges = try await badgeRepo.fetchAll()
+        #expect(badges[video.id]?.hasSubtitles == true)
+        #expect(badges[video.id]?.hasSummary == true)
+        #expect(badges[video.id]?.chapters.map(\.title) == ["Preserved Chapter"])
     }
 }

@@ -59,8 +59,7 @@ let package = Package(
         .target(
             name: "ChapReelJobs",
             dependencies: [
-                "ChapReelCore",
-                "ChapReelPersistence"
+                "ChapReelCore"
             ]
         ),
         .executableTarget(
@@ -72,6 +71,9 @@ let package = Package(
                 "ChapReelASR",
                 "ChapReelAI",
                 "ChapReelJobs"
+            ],
+            resources: [
+                .copy("Resources/AppIcon.icns")
             ]
         ),
         .testTarget(

@@ -11,41 +11,99 @@ public final class GRDBVideoRepository: VideoRepository, Sendable {
     }
 
     public func upsert(_ video: VideoItem) async throws {
-        var updatedVideo = video
-        updatedVideo.updatedAt = Date()
-        let record = VideoRecord(from: updatedVideo)
+        var sanitized = video
+        sanitized.playbackRate = PersistenceHelpers.sanitizePlaybackRate(video.playbackRate)
+        sanitized.updatedAt = Date()
+        let videoToSave = sanitized
+
         try await database.dbWriter.write { db in
-            // Use explicit exists/update/insert instead of REPLACE to preserve ON DELETE CASCADE children.
-            if try VideoRecord.exists(db, key: record.id) {
-                try record.update(db)
+            if try VideoItem.exists(db, key: videoToSave.id.uuidString) {
+                try videoToSave.update(db)
+            } else if let byHash = try VideoItem.filter(Column("content_hash") == videoToSave.contentHash).fetchOne(db) {
+                let merged = VideoItem(
+                    id: byHash.id,
+                    contentHash: videoToSave.contentHash,
+                    filePath: videoToSave.filePath,
+                    bookmarkData: videoToSave.bookmarkData,
+                    title: videoToSave.title,
+                    durationMs: videoToSave.durationMs,
+                    width: videoToSave.width,
+                    height: videoToSave.height,
+                    fileSize: videoToSave.fileSize,
+                    thumbnailPath: videoToSave.thumbnailPath ?? byHash.thumbnailPath,
+                    lastPositionMs: videoToSave.lastPositionMs,
+                    playbackRate: videoToSave.playbackRate,
+                    isFavorite: videoToSave.isFavorite,
+                    isRemoved: videoToSave.isRemoved,
+                    lastPlayedAt: videoToSave.lastPlayedAt ?? byHash.lastPlayedAt,
+                    createdAt: (byHash.isRemoved && !videoToSave.isRemoved) ? videoToSave.createdAt : byHash.createdAt,
+                    updatedAt: videoToSave.updatedAt
+                )
+                try merged.update(db)
             } else {
-                try record.insert(db)
+                try videoToSave.insert(db)
             }
         }
     }
 
     public func fetch(id: UUID) async throws -> VideoItem? {
         try await database.dbWriter.read { db in
-            try VideoRecord.fetchOne(db, key: id.uuidString)?.toDomain()
+            try VideoItem.fetchOne(db, key: id.uuidString)
         }
     }
 
     public func fetch(contentHash: String) async throws -> VideoItem? {
         try await database.dbWriter.read { db in
-            try VideoRecord
-                .filter(Column("content_hash") == contentHash)
-                .fetchOne(db)?
-                .toDomain()
+            try VideoItem.filter(Column("content_hash") == contentHash).fetchOne(db)
         }
     }
 
     public func listRecent(limit: Int) async throws -> [VideoItem] {
+        let clamped = max(0, limit)
+        guard clamped > 0 else { return [] }
+        return try await listVideos(limit: clamped)
+    }
+
+    public func listAll() async throws -> [VideoItem] {
+        try await listVideos(limit: nil)
+    }
+
+    private func listVideos(limit: Int?) async throws -> [VideoItem] {
         try await database.dbWriter.read { db in
-            let records = try VideoRecord
+            var query = VideoItem
+                .filter(Column("is_removed") == false)
                 .order(sql: "COALESCE(last_played_at, updated_at) DESC")
-                .limit(limit)
-                .fetchAll(db)
-            return try records.map { try $0.toDomain() }
+            if let limit {
+                query = query.limit(limit)
+            }
+            return try query.fetchAll(db)
+        }
+    }
+
+    public func setFavorite(videoId: UUID, isFavorite: Bool) async throws {
+        try await database.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE videos SET is_favorite = ?, updated_at = ? WHERE id = ?",
+                arguments: [isFavorite, Date(), videoId.uuidString]
+            )
+        }
+    }
+
+    public func setRemoved(videoId: UUID, isRemoved: Bool) async throws {
+        try await database.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE videos SET is_removed = ?, updated_at = ? WHERE id = ?",
+                arguments: [isRemoved, Date(), videoId.uuidString]
+            )
+        }
+    }
+
+    public func updateThumbnail(videoId: UUID, thumbnailPath: String?) async throws {
+        try await database.dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE videos SET thumbnail_path = ?, updated_at = ? WHERE id = ?",
+                arguments: [thumbnailPath, Date(), videoId.uuidString]
+            )
         }
     }
 
@@ -56,6 +114,7 @@ public final class GRDBVideoRepository: VideoRepository, Sendable {
         playedAt: Date
     ) async throws {
         let now = Date()
+        let safeRate = PersistenceHelpers.sanitizePlaybackRate(rate)
         try await database.dbWriter.write { db in
             try db.execute(
                 sql: """
@@ -66,14 +125,38 @@ public final class GRDBVideoRepository: VideoRepository, Sendable {
                         updated_at = ?
                     WHERE id = ?
                     """,
-                arguments: [positionMs, rate, playedAt, now, videoId.uuidString]
+                arguments: [max(0, positionMs), safeRate, playedAt, now, videoId.uuidString]
+            )
+        }
+    }
+
+    /// Synchronous progress flush used on application termination without main-thread async deadlock.
+    public func updatePlaybackProgressSync(
+        videoId: UUID,
+        positionMs: Int64,
+        rate: Double,
+        playedAt: Date
+    ) throws {
+        let now = Date()
+        let safeRate = PersistenceHelpers.sanitizePlaybackRate(rate)
+        try database.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE videos
+                    SET last_position_ms = ?,
+                        playback_rate = ?,
+                        last_played_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                arguments: [max(0, positionMs), safeRate, playedAt, now, videoId.uuidString]
             )
         }
     }
 
     public func delete(id: UUID) async throws {
         try await database.dbWriter.write { db in
-            _ = try VideoRecord.deleteOne(db, key: id.uuidString)
+            _ = try VideoItem.deleteOne(db, key: id.uuidString)
         }
     }
 }

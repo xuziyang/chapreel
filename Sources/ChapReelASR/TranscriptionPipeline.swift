@@ -14,6 +14,25 @@ public struct TranscriptionResult: Sendable {
     }
 }
 
+private actor MonotonicProgressReporter {
+    private var maxProgress: Double = 0
+    private var finished = false
+    private let sink: @Sendable (String, Double) async -> Void
+
+    init(sink: @escaping @Sendable (String, Double) async -> Void) {
+        self.sink = sink
+    }
+
+    func report(_ stage: String, _ progress: Double, final: Bool = false) async {
+        guard !finished else { return }
+        let clamped = progress.isFinite ? min(1.0, max(0.0, progress)) : maxProgress
+        let next = max(maxProgress, clamped)
+        maxProgress = next
+        if final { finished = true }
+        await sink(stage, next)
+    }
+}
+
 /// Orchestrates cache lookup, FFmpeg 16kHz audio extraction, local ASR transcription,
 /// temporary audio cleanup, and SQLite persistence.
 public final class TranscriptionPipeline: Sendable {
@@ -44,20 +63,20 @@ public final class TranscriptionPipeline: Sendable {
         reportProgress: @escaping @Sendable (String, Double) async -> Void
     ) async throws -> TranscriptionResult {
         let normalizedLanguage = Self.normalizeLanguage(options.languageHint)
+        let reporter = MonotonicProgressReporter(sink: reportProgress)
 
-        // 1. Reuse cached AI subtitle track if available (content-hash keyed via video.id).
+        // 1. Reuse cached AI subtitle track matching language and model preset.
         if !forceRegenerate {
             let existingTracks = try await subtitleRepository.fetchTracks(videoId: video.id)
             if let cachedTrack = existingTracks.first(where: { track in
                 guard track.sourceType == .aiASR else { return false }
-                if let normalizedLanguage {
-                    return track.language.lowercased() == normalizedLanguage.lowercased()
-                }
+                if let modelName = track.modelName, modelName != options.modelPreset.rawValue { return false }
+                if let normalizedLanguage { return track.language.lowercased() == normalizedLanguage.lowercased() }
                 return true
             }) {
                 let cachedCues = try await subtitleRepository.fetchCues(trackId: cachedTrack.id)
                 if !cachedCues.isEmpty {
-                    await reportProgress("命中本地字幕缓存", 1.0)
+                    await reporter.report("命中本地字幕缓存", 1.0, final: true)
                     return TranscriptionResult(track: cachedTrack, cues: cachedCues, fromCache: true)
                 }
             }
@@ -70,37 +89,26 @@ public final class TranscriptionPipeline: Sendable {
         let wavURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: wavURL) }
 
-        await reportProgress("提取音频", 0.02)
-        try await audioExtractor.extractAudioToWAV(
-            videoURL: videoURL,
-            durationMs: video.durationMs,
-            outputURL: wavURL
-        ) { fraction in
+        await reporter.report("提取音频", 0.02)
+        try await audioExtractor.extractAudioToWAV(videoURL: videoURL, durationMs: video.durationMs, outputURL: wavURL) { fraction in
             let scaled = 0.02 + min(1.0, max(0.0, fraction)) * 0.13
-            Task {
-                await reportProgress("提取音频", scaled)
-            }
+            Task { await reporter.report("提取音频", scaled) }
         }
 
         try Task.checkCancellation()
 
         // 3. Run local ASR inference.
-        await reportProgress("本地语音识别", 0.15)
-        let drafts = try await asrEngine.transcribe(
-            audioURL: wavURL,
-            language: normalizedLanguage
-        ) { fraction, stage in
+        await reporter.report("本地语音识别", 0.15)
+        let drafts = try await asrEngine.transcribe(audioURL: wavURL, language: normalizedLanguage) { fraction, stage in
             let scaled = 0.15 + min(1.0, max(0.0, fraction)) * 0.77
             let label = stage.isEmpty ? "本地语音识别" : stage
-            Task {
-                await reportProgress(label, scaled)
-            }
+            Task { await reporter.report(label, scaled) }
         }
 
         try Task.checkCancellation()
 
         // 4. Persist generated track and cues transactionally.
-        await reportProgress("保存字幕", 0.94)
+        await reporter.report("保存字幕", 0.94)
         let trackId = UUID()
         let track = SubtitleTrack(
             id: trackId,
@@ -112,27 +120,19 @@ public final class TranscriptionPipeline: Sendable {
             isActive: true
         )
         let cues = drafts.enumerated().map { idx, draft in
-            SubtitleCue(
-                trackId: trackId,
-                seq: idx + 1,
-                startMs: draft.startMs,
-                endMs: draft.endMs,
-                text: draft.text
-            )
+            SubtitleCue(trackId: trackId, seq: idx + 1, startMs: draft.startMs, endMs: draft.endMs, text: draft.text)
         }
         try await subtitleRepository.saveTrack(track, cues: cues)
         let persistedCues = try await subtitleRepository.fetchCues(trackId: trackId)
-        await reportProgress("已完成", 1.0)
+        await reporter.report("已完成", 1.0, final: true)
 
         return TranscriptionResult(track: track, cues: persistedCues, fromCache: false)
     }
 
     private static func normalizeLanguage(_ languageHint: String?) -> String? {
         guard let trimmed = languageHint?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty,
-              trimmed.lowercased() != "auto" else {
-            return nil
-        }
+              !trimmed.isEmpty, trimmed.lowercased() != "auto"
+        else { return nil }
         return trimmed
     }
 }

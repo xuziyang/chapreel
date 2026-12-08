@@ -3,154 +3,74 @@ import Foundation
 
 /// Supported LLM provider backends.
 public enum LLMProviderKind: String, Codable, CaseIterable, Sendable {
-    case openAICompatible = "openai_compatible"
-    case ollama = "ollama"
-    case anthropic = "anthropic"
+    case openAICompatible = "openai_compatible", ollama = "ollama", anthropic = "anthropic"
 
     public var displayName: String {
-        switch self {
-        case .openAICompatible:
-            return "OpenAI Compatible"
-        case .ollama:
-            return "Ollama (Local)"
-        case .anthropic:
-            return "Anthropic"
-        }
+        switch self { case .openAICompatible: "OpenAI Compatible"; case .ollama: "Ollama (Local)"; case .anthropic: "Anthropic" }
     }
-
     public var defaultBaseURL: URL {
         switch self {
-        case .openAICompatible:
-            return URL(string: "https://api.openai.com/v1")!
-        case .ollama:
-            return URL(string: "http://127.0.0.1:11434/v1")!
-        case .anthropic:
-            return URL(string: "https://api.anthropic.com/v1")!
+        case .openAICompatible: URL(string: "https://api.openai.com/v1")!
+        case .ollama: URL(string: "http://127.0.0.1:11434/v1")!
+        case .anthropic: URL(string: "https://api.anthropic.com/v1")!
         }
     }
-
     public var defaultModelName: String {
-        switch self {
-        case .openAICompatible:
-            return "gpt-4o-mini"
-        case .ollama:
-            return "qwen2.5:14b"
-        case .anthropic:
-            return "claude-sonnet-4-20250514"
-        }
+        switch self { case .openAICompatible: "gpt-4o-mini"; case .ollama: "qwen2.5:14b"; case .anthropic: "claude-sonnet-4-20250514" }
     }
 }
 
-/// Non-secret configuration for an LLM provider (API keys live in macOS Keychain).
+/// Non-secret configuration for an LLM provider (API keys live in a user-only 0600 local secrets file).
 public struct LLMConfiguration: Codable, Equatable, Sendable {
-    public var kind: LLMProviderKind
-    public var baseURL: URL
-    public var modelName: String
-    public var maxTokens: Int?
+    public var kind: LLMProviderKind; public var baseURL: URL; public var modelName: String; public var maxTokens: Int?
 
-    public init(
-        kind: LLMProviderKind,
-        baseURL: URL,
-        modelName: String,
-        maxTokens: Int? = 4096
-    ) {
-        self.kind = kind
-        self.baseURL = baseURL
-        self.modelName = modelName
-        self.maxTokens = maxTokens
+    public init(kind: LLMProviderKind, baseURL: URL, modelName: String, maxTokens: Int? = 4096) {
+        self.kind = kind; self.baseURL = baseURL; self.modelName = modelName; self.maxTokens = maxTokens
     }
 
-    public static let ollamaDefault = LLMConfiguration(
-        kind: .ollama,
-        baseURL: LLMProviderKind.ollama.defaultBaseURL,
-        modelName: LLMProviderKind.ollama.defaultModelName,
-        maxTokens: 4096
-    )
+    public static let ollamaDefault = LLMConfiguration(kind: .ollama, baseURL: LLMProviderKind.ollama.defaultBaseURL, modelName: LLMProviderKind.ollama.defaultModelName)
+    public static let openAIDefault = LLMConfiguration(kind: .openAICompatible, baseURL: LLMProviderKind.openAICompatible.defaultBaseURL, modelName: LLMProviderKind.openAICompatible.defaultModelName)
+    public static let deepSeekDefault = LLMConfiguration(kind: .openAICompatible, baseURL: URL(string: "https://api.deepseek.com/v1")!, modelName: "deepseek-chat")
+    public static let anthropicDefault = LLMConfiguration(kind: .anthropic, baseURL: LLMProviderKind.anthropic.defaultBaseURL, modelName: LLMProviderKind.anthropic.defaultModelName)
 
-    public static let openAIDefault = LLMConfiguration(
-        kind: .openAICompatible,
-        baseURL: LLMProviderKind.openAICompatible.defaultBaseURL,
-        modelName: LLMProviderKind.openAICompatible.defaultModelName,
-        maxTokens: 4096
-    )
-
-    public static let deepSeekDefault = LLMConfiguration(
-        kind: .openAICompatible,
-        baseURL: URL(string: "https://api.deepseek.com/v1")!,
-        modelName: "deepseek-chat",
-        maxTokens: 4096
-    )
-
-    public static let anthropicDefault = LLMConfiguration(
-        kind: .anthropic,
-        baseURL: LLMProviderKind.anthropic.defaultBaseURL,
-        modelName: LLMProviderKind.anthropic.defaultModelName,
-        maxTokens: 4096
-    )
-
-    /// Returns `true` when `baseURL` targets localhost, loopback, or a private LAN host.
+    /// Returns `true` strictly when `baseURL` targets localhost, loopback, `.local`, or RFC1918 IPv4.
     public var isLocalEndpoint: Bool {
-        guard let host = baseURL.host?.lowercased() else {
-            return kind == .ollama
+        guard let rawHost = baseURL.host?.lowercased(), !rawHost.isEmpty else { return kind == .ollama }
+        let host = (rawHost.hasPrefix("[") && rawHost.hasSuffix("]")) ? String(rawHost.dropFirst().dropLast()) : rawHost
+        if host == "localhost" || host == "::1" || host == "0.0.0.0" || (host.hasSuffix(".local") && host.count > 6) { return true }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { p -> Int? in
+            guard !p.isEmpty, p.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }), let v = Int(p), (0...255).contains(v) else { return nil }
+            return v
         }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host == "0.0.0.0" {
-            return true
-        }
-        if host.hasSuffix(".local") {
-            return true
-        }
-        if host.hasPrefix("127.") || host.hasPrefix("10.") || host.hasPrefix("192.168.") {
-            return true
-        }
-        if host.hasPrefix("172.") {
-            let parts = host.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
-                return true
-            }
-        }
-        return false
+        guard octets.count == 4 else { return false }
+        return octets[0] == 127 || octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) || (octets[0] == 172 && (16...31).contains(octets[1]))
     }
 }
 
 /// Errors thrown by the LLM integration and video analysis pipeline.
 public enum LLMError: Error, LocalizedError, Equatable, Sendable {
-    case missingAPIKey(String)
-    case invalidBaseURL(String)
-    case invalidResponse
-    case httpError(statusCode: Int, message: String)
-    case decodingFailed(String)
-    case emptyTranscript
-    case privacyConsentRequired
+    case missingAPIKey(String), invalidBaseURL(String), invalidResponse, httpError(statusCode: Int, message: String)
+    case decodingFailed(String), emptyTranscript, noChapters, emptyQuestion, privacyConsentRequired
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey(let providerName):
-            return "API key is missing for \(providerName). Configure it in Settings > AI Model."
-        case .invalidBaseURL(let urlString):
-            return "Invalid LLM endpoint URL: \(urlString)"
-        case .invalidResponse:
-            return "The LLM endpoint returned an unexpected or empty response."
-        case .httpError(let statusCode, let message):
-            return "LLM request failed (HTTP \(statusCode)): \(message)"
-        case .decodingFailed(let detail):
-            return "Failed to parse structured JSON from LLM response: \(detail)"
-        case .emptyTranscript:
-            return "No subtitle cues are available to analyze."
-        case .privacyConsentRequired:
-            return "Explicit confirmation is required before sending subtitle text to a cloud LLM endpoint."
+        case .missingAPIKey(let name): "API key is missing for \(name). Configure it in Settings > AI Model."
+        case .invalidBaseURL(let url): "Invalid LLM endpoint URL: \(url)"
+        case .invalidResponse: "The LLM endpoint returned an unexpected or empty response."
+        case .httpError(let code, let msg): "LLM request failed (HTTP \(code)): \(msg)"
+        case .decodingFailed(let detail): "Failed to parse structured JSON from LLM response: \(detail)"
+        case .emptyTranscript: "No subtitle cues are available to analyze."
+        case .noChapters: "No chapters are available to summarize."
+        case .emptyQuestion: "Question text is empty."
+        case .privacyConsentRequired: "Explicit confirmation is required before sending subtitle text to a cloud LLM endpoint."
         }
     }
 }
 
 /// HTTP response container decoupled from `URLSession` for deterministic unit testing.
 public struct HTTPResponseData: Sendable {
-    public var statusCode: Int
-    public var data: Data
-
-    public init(statusCode: Int, data: Data) {
-        self.statusCode = statusCode
-        self.data = data
-    }
+    public var statusCode: Int; public var data: Data
+    public init(statusCode: Int, data: Data) { self.statusCode = statusCode; self.data = data }
 }
 
 /// Pluggable HTTP transport for LLM providers so network logic can be tested offline.
@@ -162,40 +82,24 @@ public protocol HTTPTransport: Sendable {
 /// Default `URLSession`-backed HTTP transport.
 public final class URLSessionHTTPTransport: HTTPTransport, @unchecked Sendable {
     private let session: URLSession
-
-    public init(session: URLSession = .shared) {
-        self.session = session
-    }
+    public init(session: URLSession = .shared) { self.session = session }
 
     public func data(for request: URLRequest) async throws -> HTTPResponseData {
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw LLMError.invalidResponse
-        }
+        guard let http = response as? HTTPURLResponse else { throw LLMError.invalidResponse }
         return HTTPResponseData(statusCode: http.statusCode, data: data)
     }
 
     public func lineStream(for request: URLRequest) async throws -> (Int, AsyncThrowingStream<String, Error>) {
         let (bytes, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw LLMError.invalidResponse
-        }
-        let statusCode = http.statusCode
+        guard let http = response as? HTTPURLResponse else { throw LLMError.invalidResponse }
         let stream = AsyncThrowingStream<String, Error> { continuation in
             let task = Task {
-                do {
-                    for try await line in bytes.lines {
-                        continuation.yield(line)
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
+                do { for try await line in bytes.lines { continuation.yield(line) }; continuation.finish() }
+                catch { continuation.finish(throwing: error) }
             }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+            continuation.onTermination = { _ in task.cancel() }
         }
-        return (statusCode, stream)
+        return (http.statusCode, stream)
     }
 }

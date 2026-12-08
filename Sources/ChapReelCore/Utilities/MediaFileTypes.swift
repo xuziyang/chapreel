@@ -19,12 +19,15 @@ public enum MediaFileTypes {
     }
 
     /// Returns a safe resume position in milliseconds, restarting from 0 if the
-    /// video was never started or already reached the final 3 seconds.
+    /// video was never started or already reached the final 3 seconds (for clips > 3s).
     public static func resumePositionMs(lastPositionMs: Int64, durationMs: Int64) -> Int64 {
         guard lastPositionMs > 0 else { return 0 }
-        if durationMs > 0, lastPositionMs >= max(0, durationMs - 3_000) {
+        guard durationMs > 0 else { return lastPositionMs }
+        if durationMs > 3_000 {
+            if lastPositionMs >= durationMs - 3_000 { return 0 }
+        } else if lastPositionMs >= durationMs {
             return 0
         }
-        return lastPositionMs
+        return min(lastPositionMs, durationMs)
     }
 }

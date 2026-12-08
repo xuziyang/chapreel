@@ -35,16 +35,45 @@ struct LibMPVEngineTests {
         container: TestContainer,
         in directory: URL
     ) throws -> URL {
-        let outputURL = directory.appendingPathComponent("sample.\(container.rawValue)")
+        try generateVideo(
+            ffmpegPath: ffmpegPath,
+            inputVideoSource: "testsrc2=size=160x120:rate=15:duration=2",
+            fileName: "sample.\(container.rawValue)",
+            videoCodec: container.videoCodec,
+            audioCodec: container.audioCodec,
+            in: directory
+        )
+    }
+
+    private func generateRedVideo(ffmpegPath: String, in directory: URL) throws -> URL {
+        try generateVideo(
+            ffmpegPath: ffmpegPath,
+            inputVideoSource: "color=c=red:size=160x120:rate=15:duration=2",
+            fileName: "red.mp4",
+            videoCodec: "libx264",
+            audioCodec: "aac",
+            in: directory
+        )
+    }
+
+    private func generateVideo(
+        ffmpegPath: String,
+        inputVideoSource: String,
+        fileName: String,
+        videoCodec: String,
+        audioCodec: String,
+        in directory: URL
+    ) throws -> URL {
+        let outputURL = directory.appendingPathComponent(fileName)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: ffmpegPath)
         process.arguments = [
             "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15:duration=2",
+            "-f", "lavfi", "-i", inputVideoSource,
             "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-            "-c:v", container.videoCodec,
+            "-c:v", videoCodec,
             "-pix_fmt", "yuv420p",
-            "-c:a", container.audioCodec,
+            "-c:a", audioCodec,
             "-shortest",
             outputURL.path
         ]
@@ -182,5 +211,59 @@ struct LibMPVEngineTests {
             try await engine.load(url: missingURL, startPositionMs: 0)
         }
         await engine.stop()
+    }
+
+    @Test("Embedded mode renders video frames when load precedes attach and across layer re-attach")
+    func embeddedModeRendersFramesAcrossAttachLifecycle() async throws {
+        guard let ffmpeg = findFFmpeg() else {
+            return
+        }
+
+        try await withTempDirectory { tempDir in
+            let redVideoURL = try generateRedVideo(ffmpegPath: ffmpeg, in: tempDir)
+            let engine = await MainActor.run { LibMPVEngine(renderMode: .embedded) }
+
+            // 1. Load before render layer attaches (matches AppState.selectVideo)
+            try await engine.load(url: redVideoURL, startPositionMs: 0)
+            let layer1 = await MainActor.run { () -> MPVOpenGLLayer in
+                let layer = MPVOpenGLLayer()
+                engine.attach(renderLayer: layer)
+                return layer
+            }
+            #expect(layer1.hasRenderContext)
+
+            let renderedFirst = await waitUntil {
+                guard engine.currentState.videoSize == VideoDimensions(width: 160, height: 120),
+                      let rgba = layer1.renderOffscreenCenterPixelRGBA(width: 160, height: 120) else {
+                    return false
+                }
+                return rgba[0] > 200 && rgba[1] < 50 && rgba[2] < 50
+            }
+            #expect(renderedFirst)
+
+            // 2. Detach layer1 while keeping mpv alive (matches returning to library), load again before layer2 attaches
+            await MainActor.run { engine.detach(renderLayer: layer1) }
+            #expect(!layer1.hasRenderContext)
+
+            try await engine.load(url: redVideoURL, startPositionMs: 0)
+            let layer2 = await MainActor.run { () -> MPVOpenGLLayer in
+                let layer = MPVOpenGLLayer()
+                engine.attach(renderLayer: layer)
+                return layer
+            }
+            #expect(layer2.hasRenderContext)
+
+            let renderedSecond = await waitUntil {
+                guard engine.currentState.videoSize == VideoDimensions(width: 160, height: 120),
+                      let rgba = layer2.renderOffscreenCenterPixelRGBA(width: 160, height: 120) else {
+                    return false
+                }
+                return rgba[0] > 200 && rgba[1] < 50 && rgba[2] < 50
+            }
+            #expect(renderedSecond)
+
+            await engine.stop()
+            #expect(!layer2.hasRenderContext)
+        }
     }
 }

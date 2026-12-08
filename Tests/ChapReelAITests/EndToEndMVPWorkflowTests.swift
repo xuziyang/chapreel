@@ -75,8 +75,7 @@ struct EndToEndMVPWorkflowTests {
         let secondCueId = try #require(savedCues[1].id)
         try await subtitleRepo.updateCueText(
             cueId: secondCueId,
-            text: "First we explore libmpv hardware VideoToolbox decoding.",
-            translatedText: nil
+            text: "First we explore libmpv hardware VideoToolbox decoding."
         )
         savedCues = try await subtitleRepo.fetchCues(trackId: track.id)
         let timeline = SubtitleTimelineIndex(cues: savedCues)

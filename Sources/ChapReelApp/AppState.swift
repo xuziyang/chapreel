@@ -8,34 +8,22 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
-/// Right-hand AI inspector tabs.
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case subtitles
-    case summary
-    case chapters
-
+    case subtitles, summary, chapters, qa
     var id: String { rawValue }
-
     var title: String {
         switch self {
-        case .subtitles:
-            return "字幕"
-        case .summary:
-            return "总结"
-        case .chapters:
-            return "章节"
+        case .subtitles: return "字幕"
+        case .summary: return "总结"
+        case .chapters: return "章节"
+        case .qa: return "问答"
         }
     }
 }
 
-/// Supported window appearance preferences.
 enum AppAppearanceMode: String, CaseIterable, Identifiable {
-    case system
-    case light
-    case dark
-
+    case system, light, dark
     var id: String { rawValue }
-
     var label: String {
         switch self {
         case .system: return "跟随系统"
@@ -45,449 +33,638 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum LibraryFilter: Hashable {
+    case home, all, recent, favorites, unwatched
+    case folder(UUID)
+}
+
+enum LibraryViewMode: String, CaseIterable, Identifiable {
+    case grid, list
+    var id: String { rawValue }
+    var icon: String { self == .grid ? "square.grid.2x2" : "list.bullet" }
+    var label: String { self == .grid ? "网格视图" : "列表视图" }
+}
+
+enum LibrarySort: String, CaseIterable, Identifiable {
+    case recent, title, duration, added
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .recent: return "按最近播放"
+        case .title: return "按标题"
+        case .duration: return "按时长"
+        case .added: return "按导入时间"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .recent: return "clock"
+        case .title: return "textformat"
+        case .duration: return "timer"
+        case .added: return "tray.and.arrow.down"
+        }
+    }
+}
+
+struct LibraryBadge: Equatable {
+    var hasSubtitles: Bool
+    var chapterCount: Int
+    var chapters: [Chapter]
+    var hasSummary: Bool
+    var latestFailedJob: AIJob?
+
+    init(snapshot: LibraryVideoBadgeSnapshot) {
+        self.hasSubtitles = snapshot.hasSubtitles
+        self.chapterCount = snapshot.chapters.count
+        self.chapters = snapshot.chapters
+        self.hasSummary = snapshot.hasSummary
+        self.latestFailedJob = snapshot.latestFailedJob
+    }
+}
+
+struct LibraryStats: Equatable {
+    var total = 0, recent = 0, favorites = 0, unwatched = 0
+}
+
+@MainActor
+@Observable
+final class CRHoverFlag { var isHovered = false }
+
 /// Top-level observable application state for the ChapReel window.
 @MainActor
 @Observable
 final class AppState {
     private static let appearanceDefaultsKey = "chapreel.ui.appearanceMode"
+    private static let sidebarWidthDefaultsKey = "chapreel.ui.leftSidebarWidth.v2"
+    private static let slowerShortcutDefaultsKey = "chapreel.shortcuts.playback.slower"
+    private static let fasterShortcutDefaultsKey = "chapreel.shortcuts.playback.faster"
+    private static let resetShortcutDefaultsKey = "chapreel.shortcuts.playback.reset"
+    static let sidebarWidthRange: ClosedRange<CGFloat> = 190...280
 
-    var isLeftSidebarVisible: Bool = true
-    var isRightInspectorVisible: Bool = true
+    var isLeftSidebarVisible = true
+    var isRightInspectorVisible = true
+    private(set) var isFullscreen = false
+    var leftSidebarWidth: CGFloat = 212
     var selectedInspectorTab: InspectorTab = .subtitles
     var appearanceMode: AppAppearanceMode
-    var isFloatingMiniPlayer: Bool = false
+    var isFloatingMiniPlayer = false
     var playlist: [VideoItem] = []
-    var recentVideos: [VideoItem] = []
+    var allVideos: [VideoItem] = []
+    var libraryFolders: [LibraryFolder] = []
+    var libraryFilter: LibraryFilter = .home { didSet { rebuildDisplayedVideos() } }
+    var librarySort: LibrarySort = .recent { didSet { rebuildDisplayedVideos() } }
+    var libraryViewMode: LibraryViewMode = .grid
+    var librarySearchQuery: String = "" { didSet { rebuildDisplayedVideos() } }
+    var librarySearchFocusNonce = 0
+    var libraryBadges: [UUID: LibraryBadge] = [:]
+    var selectedLibraryVideoId: UUID?
+    var isDropTargeted = false
+    var toolbarWindowWidth: CGFloat = 1280
+    var isLibraryRefreshing = false
     var selectedVideo: VideoItem?
     var databaseError: String?
+
+    private(set) var homeSections = HomeSections()
+    private(set) var displayedLibraryVideos: [VideoItem] = []
+    private(set) var libraryStats = LibraryStats()
+    private(set) var folderCounts: [UUID: Int] = [:]
+    private(set) var folderNamesByVideoId: [UUID: String] = [:]
+    private(set) var activeJobByVideoId: [UUID: AIJob] = [:]
+    private(set) var failedJobByVideoId: [UUID: AIJob] = [:]
 
     var playerViewModel: PlayerViewModel
     var subtitleViewModel: SubtitleViewModel
     var analysisViewModel: AnalysisViewModel
     var jobHUDViewModel: JobHUDViewModel
-    var selectedSettingsTab: AppSettingsTab = .asr
+    var selectedSettingsTab: AppSettingsTab = .general
+    var playbackShortcuts: PlaybackShortcutBindings {
+        didSet {
+            guard oldValue != playbackShortcuts else { return }
+            Self.persistPlaybackShortcuts(playbackShortcuts, to: userDefaults)
+        }
+    }
 
     private let videoRepository: (any VideoRepository)?
+    private let subtitleRepository: (any SubtitleRepository)?
+    private let analysisRepository: (any AnalysisRepository)?
+    private let badgeRepository: GRDBLibraryBadgeRepository?
+    private let mediaLibraryService: MediaLibraryService?
     private let importService: MediaImportService?
     private let jobQueue: JobQueue?
     private let userDefaults: UserDefaults
     private let shortcutMonitor = KeyboardShortcutMonitor()
+    private let directoryWatcher = DirectoryWatcher()
 
-    private var savedLeftSidebarVisible: Bool = true
-    private var savedRightInspectorVisible: Bool = true
+    private var hoverFlags: [String: CRHoverFlag] = [:]
+    private var watchedPaths: [String] = []
+    private var selectionGeneration = 0
+    private var savedLeftSidebarVisible = true
+    private var savedRightInspectorVisible = true
     private var savedWindowFrame: NSRect?
+    private var sidebarWidthAtResizeStart: CGFloat = 212
+    private var isResizingSidebar = false
 
     init(database: AppDatabase? = nil, userDefaults: UserDefaults = .standard) {
         let vRepo = database.map { GRDBVideoRepository(database: $0) }
         let sRepo = database.map { GRDBSubtitleRepository(database: $0) }
         let aRepo = database.map { GRDBAnalysisRepository(database: $0) }
         let jRepo = database.map { GRDBJobRepository(database: $0) }
+        let fRepo = database.map { GRDBLibraryFolderRepository(database: $0) }
         let queue = jRepo.map { JobQueue(jobRepository: $0) }
+        let importer = MediaImportService(videoRepository: vRepo ?? EmptyVideoRepository())
+        let thumbsDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ChapReel/Thumbnails", isDirectory: true)
 
-        let fallbackImport = MediaImportService(
-            videoRepository: vRepo ?? EmptyVideoRepository()
-        )
-        self.videoRepository = vRepo
-        self.importService = fallbackImport
+        self.videoRepository = vRepo; self.subtitleRepository = sRepo; self.analysisRepository = aRepo
+        self.badgeRepository = database.map { GRDBLibraryBadgeRepository(database: $0) }
+        self.mediaLibraryService = (vRepo != nil && fRepo != nil)
+            ? MediaLibraryService(folderRepository: fRepo!, videoRepository: vRepo!, importService: importer, thumbnailGenerator: VideoThumbnailGenerator(outputDirectory: thumbsDir))
+            : nil
+        self.importService = importer
         self.jobQueue = queue
         self.userDefaults = userDefaults
-        if let rawAppearance = userDefaults.string(forKey: Self.appearanceDefaultsKey),
-           let loadedAppearance = AppAppearanceMode(rawValue: rawAppearance) {
-            self.appearanceMode = loadedAppearance
-        } else {
-            self.appearanceMode = .system
+        self.appearanceMode = userDefaults.string(forKey: Self.appearanceDefaultsKey).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        self.playbackShortcuts = Self.loadPlaybackShortcuts(from: userDefaults)
+        self.playerViewModel = PlayerViewModel(engine: LibMPVEngine(renderMode: .embedded), importService: importer, videoRepository: vRepo, analysisRepository: aRepo)
+        self.subtitleViewModel = SubtitleViewModel(subtitleRepository: sRepo, jobQueue: queue)
+        self.analysisViewModel = AnalysisViewModel(analysisRepository: aRepo, jobQueue: queue)
+        self.jobHUDViewModel = JobHUDViewModel(jobQueue: queue, jobRepository: jRepo)
+
+        if userDefaults.object(forKey: Self.sidebarWidthDefaultsKey) != nil {
+            leftSidebarWidth = Self.clampSidebarWidth(CGFloat(userDefaults.double(forKey: Self.sidebarWidthDefaultsKey)))
+            sidebarWidthAtResizeStart = leftSidebarWidth
         }
-        self.playerViewModel = PlayerViewModel(
-            engine: LibMPVEngine(renderMode: .embedded),
-            importService: fallbackImport,
-            videoRepository: vRepo,
-            analysisRepository: aRepo
-        )
-        self.subtitleViewModel = SubtitleViewModel(
-            subtitleRepository: sRepo,
-            jobQueue: queue
-        )
-        self.analysisViewModel = AnalysisViewModel(
-            analysisRepository: aRepo,
-            jobQueue: queue
-        )
-        self.jobHUDViewModel = JobHUDViewModel(
-            jobQueue: queue,
-            jobRepository: jRepo
-        )
-        wireTimelineAndChapters()
+        wireCallbacks()
         startKeyboardShortcuts()
     }
 
     static func makeDefault() -> AppState {
         do {
-            let appSupport = FileManager.default.urls(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask
-            ).first!
-            let dbPath = appSupport
-                .appendingPathComponent("ChapReel", isDirectory: true)
-                .appendingPathComponent("chapreel.sqlite")
-                .path
-            let database = try AppDatabase.onDisk(at: dbPath)
-            return AppState(database: database)
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            return AppState(database: try AppDatabase.onDisk(at: appSupport.appendingPathComponent("ChapReel/chapreel.sqlite").path))
         } catch {
-            let state = AppState(database: nil)
-            state.databaseError = error.localizedDescription
-            return state
+            let state = AppState(database: nil); state.databaseError = error.localizedDescription; return state
         }
     }
 
     func bootstrap() async {
+        applyAppKitAppearance()
         try? await jobQueue?.recoverInterruptedJobs()
         await jobHUDViewModel.loadInitialJobs()
-        await loadRecentVideos()
+        await refreshLibrary()
     }
 
-    func loadRecentVideos() async {
-        guard let videoRepository else { return }
-        do {
-            recentVideos = try await videoRepository.listRecent(limit: 50)
-        } catch {
-            databaseError = error.localizedDescription
+    func hoverFlag(for key: String) -> CRHoverFlag {
+        if let existing = hoverFlags[key] { return existing }
+        if hoverFlags.count > 512 { hoverFlags.removeAll(keepingCapacity: true) }
+        let flag = CRHoverFlag(); hoverFlags[key] = flag; return flag
+    }
+
+    var libraryFilterTitle: String {
+        switch libraryFilter {
+        case .home: return "首页"
+        case .all: return "全部视频"
+        case .recent: return "最近播放"
+        case .favorites: return "收藏夹"
+        case .unwatched: return "未观看"
+        case .folder(let id): return libraryFolders.first { $0.id == id }?.displayName ?? "文件夹"
         }
     }
 
-    func toggleLeftSidebar() {
-        isLeftSidebarVisible.toggle()
+    var playbackQueue: [VideoItem] { playlist.count > 1 ? playlist : Array(displayedLibraryVideos.prefix(8)) }
+
+    func focusLibrarySearch() {
+        if selectedVideo != nil { Task { await returnToLibrary() } }
+        librarySearchFocusNonce += 1
     }
 
-    func toggleRightInspector() {
-        isRightInspectorVisible.toggle()
-    }
+    private func rebuildAllDerivedState() {
+        var stats = LibraryStats(total: allVideos.count)
+        var fCounts: [UUID: Int] = [:]
+        var fNames: [UUID: String] = [:]
+        let folderPrefixes = libraryFolders.map { ($0.id, $0.displayName, $0.path, $0.path.hasSuffix("/") ? $0.path : $0.path + "/") }
 
-    func toggleFullscreen() {
-        NSApp.keyWindow?.toggleFullScreen(nil)
-    }
-
-    func setAppearanceMode(_ mode: AppAppearanceMode) {
-        appearanceMode = mode
-        userDefaults.set(mode.rawValue, forKey: Self.appearanceDefaultsKey)
-    }
-
-    func toggleFloatingMiniPlayer() {
-        let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible })
-
-        if !isFloatingMiniPlayer {
-            savedLeftSidebarVisible = isLeftSidebarVisible
-            savedRightInspectorVisible = isRightInspectorVisible
-            savedWindowFrame = window?.frame
-
-            isFloatingMiniPlayer = true
-            isLeftSidebarVisible = false
-            isRightInspectorVisible = false
-
-            if let window {
-                if window.styleMask.contains(.fullScreen) {
-                    window.toggleFullScreen(nil)
-                }
-                window.level = .floating
-                window.collectionBehavior.insert(.canJoinAllSpaces)
-
-                if let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame {
-                    let targetWidth: CGFloat = min(480, visibleFrame.width - 48)
-                    let targetHeight: CGFloat = min(305, visibleFrame.height - 48)
-                    let originX = visibleFrame.maxX - targetWidth - 24
-                    let originY = visibleFrame.minY + 24
-                    let targetFrame = NSRect(x: originX, y: originY, width: targetWidth, height: targetHeight)
-                    window.setFrame(targetFrame, display: true, animate: true)
-                }
+        for video in allVideos {
+            if video.isFavorite { stats.favorites += 1 }
+            if video.lastPlayedAt != nil || video.lastPositionMs > 0 { stats.recent += 1 }
+            if VideoWatchStatus.isUnwatched(video) { stats.unwatched += 1 }
+            for fp in folderPrefixes where video.filePath == fp.2 || video.filePath.hasPrefix(fp.3) {
+                fCounts[fp.0, default: 0] += 1
+                if fNames[video.id] == nil { fNames[video.id] = fp.1 }
             }
-        } else {
-            isFloatingMiniPlayer = false
-            isLeftSidebarVisible = savedLeftSidebarVisible
-            isRightInspectorVisible = savedRightInspectorVisible
+        }
+        libraryStats = stats; folderCounts = fCounts; folderNamesByVideoId = fNames
+        homeSections = HomeSections.build(from: allVideos)
+        rebuildJobLookups(); rebuildDisplayedVideos()
+    }
 
-            if let window {
-                window.level = .normal
-                window.collectionBehavior.remove(.canJoinAllSpaces)
-                if let savedWindowFrame {
-                    window.setFrame(savedWindowFrame, display: true, animate: true)
-                }
+    private func rebuildJobLookups() {
+        var active: [UUID: AIJob] = [:]; var latestByVideo: [UUID: AIJob] = [:]
+        for job in jobHUDViewModel.jobs {
+            if job.status == .running || (job.status == .queued && active[job.videoId] == nil) { active[job.videoId] = job }
+            if let existing = latestByVideo[job.videoId], job.createdAt <= existing.createdAt { continue }
+            latestByVideo[job.videoId] = job
+        }
+        var failed: [UUID: AIJob] = [:]
+        for video in allVideos where active[video.id] == nil {
+            if let live = latestByVideo[video.id], live.status == .failed { failed[video.id] = live }
+            else if let persisted = libraryBadges[video.id]?.latestFailedJob { failed[video.id] = persisted }
+        }
+        activeJobByVideoId = active; failedJobByVideoId = failed
+    }
+
+    private func rebuildDisplayedVideos() {
+        var items: [VideoItem]
+        switch libraryFilter {
+        case .home, .all: items = allVideos
+        case .favorites: items = allVideos.filter(\.isFavorite)
+        case .recent: items = allVideos.filter { $0.lastPlayedAt != nil || $0.lastPositionMs > 0 }
+        case .unwatched: items = allVideos.filter(VideoWatchStatus.isUnwatched)
+        case .folder(let folderId):
+            if let folder = libraryFolders.first(where: { $0.id == folderId }) {
+                let prefix = folder.path.hasSuffix("/") ? folder.path : folder.path + "/"
+                items = allVideos.filter { $0.filePath == folder.path || $0.filePath.hasPrefix(prefix) }
+            } else { items = [] }
+        }
+        let query = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            items = items.filter {
+                $0.title.localizedCaseInsensitiveContains(query)
+                    || $0.filePath.localizedCaseInsensitiveContains(query)
+                    || (folderNamesByVideoId[$0.id]?.localizedCaseInsensitiveContains(query) == true)
             }
+        }
+        switch librarySort {
+        case .recent: items.sort { ($0.lastPlayedAt ?? $0.updatedAt) > ($1.lastPlayedAt ?? $1.updatedAt) }
+        case .title: items.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case .duration: items.sort { $0.durationMs > $1.durationMs }
+        case .added: items.sort { $0.createdAt > $1.createdAt }
+        }
+        displayedLibraryVideos = items
+    }
+
+    func refreshLibraryBadges() async {
+        guard let badgeRepository, let snapshots = try? await badgeRepository.fetchAll() else { return }
+        libraryBadges = snapshots.mapValues(LibraryBadge.init(snapshot:)); rebuildAllDerivedState()
+    }
+
+    func refreshLibraryBadge(for videoId: UUID) async {
+        guard allVideos.contains(where: { $0.id == videoId }),
+              let badgeRepository,
+              let snapshot = try? await badgeRepository.fetch(videoId: videoId),
+              allVideos.contains(where: { $0.id == videoId })
+        else { return }
+        libraryBadges[videoId] = LibraryBadge(snapshot: snapshot); rebuildAllDerivedState()
+    }
+
+    func refreshLibrary(restoringFolderId: UUID? = nil) async {
+        guard let mediaLibraryService, !isLibraryRefreshing else { return }
+        isLibraryRefreshing = true; defer { isLibraryRefreshing = false }
+        do {
+            let snapshot = try await mediaLibraryService.refresh(restoringFolderId: restoringFolderId)
+            allVideos = snapshot.videos; libraryFolders = snapshot.folders
+            restartDirectoryWatcher()
+        } catch { databaseError = error.localizedDescription }
+        await refreshLibraryBadges()
+    }
+
+    func presentLibraryFolderPanel() {
+        presentPanel(title: "选择媒体库文件夹", files: false, directories: true, multiple: true) { urls in
+            for url in urls { await self.addLibraryFolder(url) }
         }
     }
 
     func presentOpenPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "选择视频文件或文件夹"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, .avi, .video, .folder]
-
-        if panel.runModal() == .OK {
-            let urls = panel.urls
-            Task {
-                await importFilesAndFolders(urls: urls)
-            }
+        presentPanel(title: "选择视频文件或文件夹", files: true, directories: true, multiple: true, types: [.movie, .mpeg4Movie, .quickTimeMovie, .avi, .video, .folder]) {
+            await self.importFilesAndFolders(urls: $0)
         }
     }
 
-    func presentSubtitleOpenPanel() {
-        let panel = NSOpenPanel()
-        panel.title = "加载外部字幕文件"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        var types: [UTType] = []
-        for ext in MediaFileTypes.subtitleExtensions {
-            if let ut = UTType(filenameExtension: ext) {
-                types.append(ut)
-            }
-        }
-        panel.allowedContentTypes = types.isEmpty ? [.plainText] : types
+    private func presentPanel(title: String, files: Bool, directories: Bool, multiple: Bool, types: [UTType]? = nil, handler: @escaping @MainActor ([URL]) async -> Void) {
+        let panel = NSOpenPanel(); panel.title = title; panel.canChooseFiles = files; panel.canChooseDirectories = directories; panel.allowsMultipleSelection = multiple
+        if let types { panel.allowedContentTypes = types }
+        if panel.runModal() == .OK { let urls = panel.urls; Task { await handler(urls) } }
+    }
 
-        if panel.runModal() == .OK, let url = panel.url {
-            Task {
-                await handleExternalSubtitleSelection(url: url)
+    func addLibraryFolder(_ url: URL) async {
+        do {
+            let folder = try await mediaLibraryService?.addFolder(url: url)
+            await refreshLibrary(restoringFolderId: folder?.id)
+        } catch { databaseError = error.localizedDescription }
+    }
+
+    func removeLibraryFolder(_ folder: LibraryFolder) async {
+        if libraryFilter == .folder(folder.id) { libraryFilter = .all }
+        do { try await mediaLibraryService?.removeFolder(id: folder.id); await refreshLibrary() } catch { databaseError = error.localizedDescription }
+    }
+
+    func toggleFavorite(_ video: VideoItem) async {
+        guard let videoRepository else { return }
+        let newValue = !video.isFavorite
+        do {
+            try await videoRepository.setFavorite(videoId: video.id, isFavorite: newValue)
+            if let idx = allVideos.firstIndex(where: { $0.id == video.id }) { allVideos[idx].isFavorite = newValue }
+            if let idx = playlist.firstIndex(where: { $0.id == video.id }) { playlist[idx].isFavorite = newValue }
+            if selectedVideo?.id == video.id { selectedVideo?.isFavorite = newValue }
+            rebuildAllDerivedState()
+        } catch { databaseError = error.localizedDescription }
+    }
+
+    private func restartDirectoryWatcher() {
+        let paths = libraryFolders.map(\.path).filter { FileManager.default.fileExists(atPath: $0) }
+        guard paths != watchedPaths else { return }
+        watchedPaths = paths
+        guard !paths.isEmpty else { directoryWatcher.stop(); return }
+        directoryWatcher.start(paths: paths) { [weak self] in Task { @MainActor in await self?.refreshLibrary() } }
+    }
+
+    private func syncVideoIntoLibrary(_ updated: VideoItem) {
+        if selectedVideo?.id == updated.id { selectedVideo = updated }
+        if let idx = allVideos.firstIndex(where: { $0.id == updated.id }) { allVideos[idx] = updated }
+        if let idx = playlist.firstIndex(where: { $0.id == updated.id }) { playlist[idx] = updated }
+        rebuildAllDerivedState()
+    }
+
+    func toggleLeftSidebar() { isLeftSidebarVisible.toggle() }
+    func toggleRightInspector() { isRightInspectorVisible.toggle() }
+    func toggleFullscreen() {
+        guard !isFloatingMiniPlayer else { return }
+        mainAppWindow()?.toggleFullScreen(nil)
+    }
+
+    func updateFullscreenState(for window: NSWindow?) {
+        guard let window, window === mainAppWindow() else { return }
+        isFullscreen = window.styleMask.contains(.fullScreen)
+    }
+
+    func resizeSidebar(toTranslation translation: CGFloat) {
+        if !isResizingSidebar { isResizingSidebar = true; sidebarWidthAtResizeStart = leftSidebarWidth }
+        leftSidebarWidth = Self.clampSidebarWidth(sidebarWidthAtResizeStart + translation)
+    }
+
+    func endSidebarResize() { isResizingSidebar = false; userDefaults.set(Double(leftSidebarWidth), forKey: Self.sidebarWidthDefaultsKey) }
+    private static func clampSidebarWidth(_ width: CGFloat) -> CGFloat { min(sidebarWidthRange.upperBound, max(sidebarWidthRange.lowerBound, width)) }
+
+    func returnToLibrary() async {
+        selectionGeneration += 1; await playerViewModel.pause(); selectedVideo = nil; await refreshLibraryBadges()
+    }
+
+    func setAppearanceMode(_ mode: AppAppearanceMode) {
+        appearanceMode = mode; userDefaults.set(mode.rawValue, forKey: Self.appearanceDefaultsKey); applyAppKitAppearance()
+    }
+
+    func setPlaybackShortcut(_ key: String, for action: PlaybackShortcutAction) {
+        playbackShortcuts.setKey(key, for: action)
+    }
+
+    func resetPlaybackShortcuts() { playbackShortcuts = .defaults }
+
+    private static func loadPlaybackShortcuts(from defaults: UserDefaults) -> PlaybackShortcutBindings {
+        PlaybackShortcutBindings.load(
+            slower: defaults.string(forKey: slowerShortcutDefaultsKey),
+            faster: defaults.string(forKey: fasterShortcutDefaultsKey),
+            reset: defaults.string(forKey: resetShortcutDefaultsKey)
+        )
+    }
+
+    private static func persistPlaybackShortcuts(_ bindings: PlaybackShortcutBindings, to defaults: UserDefaults) {
+        defaults.set(bindings.slowerKey, forKey: slowerShortcutDefaultsKey)
+        defaults.set(bindings.fasterKey, forKey: fasterShortcutDefaultsKey)
+        defaults.set(bindings.resetKey, forKey: resetShortcutDefaultsKey)
+    }
+
+    func applyAppKitAppearance() {
+        NSApp.appearance = switch appearanceMode { case .system: nil; case .light: NSAppearance(named: .aqua); case .dark: NSAppearance(named: .darkAqua) }
+    }
+
+    private func mainAppWindow() -> NSWindow? {
+        if let main = NSApp.mainWindow, main.isVisible, !main.isSheet { return main }
+        if let key = NSApp.keyWindow, key.isVisible, !key.isSheet { return key }
+        return NSApp.windows.first { $0.isVisible && !$0.isSheet }
+    }
+
+    func toggleFloatingMiniPlayer() {
+        guard isFloatingMiniPlayer || selectedVideo != nil else { return }
+        let window = mainAppWindow()
+        if !isFloatingMiniPlayer {
+            savedLeftSidebarVisible = isLeftSidebarVisible; savedRightInspectorVisible = isRightInspectorVisible
+            if let window, !window.styleMask.contains(.fullScreen) { savedWindowFrame = window.frame }
+            isFloatingMiniPlayer = true; isLeftSidebarVisible = false; isRightInspectorVisible = false
+            if let window {
+                let applyMiniFrame = {
+                    window.level = .floating; window.collectionBehavior.insert(.canJoinAllSpaces)
+                    if let vf = (window.screen ?? NSScreen.main)?.visibleFrame {
+                        let (w, h) = (min(480, vf.width - 48), min(305, vf.height - 48))
+                        window.setFrame(NSRect(x: vf.maxX - w - 24, y: vf.minY + 24, width: w, height: h), display: true, animate: true)
+                    }
+                }
+                if window.styleMask.contains(.fullScreen) {
+                    window.toggleFullScreen(nil)
+                    Task { @MainActor in try? await Task.sleep(for: .milliseconds(350)); if self.isFloatingMiniPlayer { applyMiniFrame() } }
+                } else { applyMiniFrame() }
+            }
+        } else {
+            isFloatingMiniPlayer = false; isLeftSidebarVisible = savedLeftSidebarVisible; isRightInspectorVisible = savedRightInspectorVisible
+            if let window {
+                window.level = .normal; window.collectionBehavior.remove(.canJoinAllSpaces)
+                if let savedWindowFrame { window.setFrame(savedWindowFrame, display: true, animate: true) }
             }
         }
     }
 
     func toggleOverlaySubtitles() {
         subtitleViewModel.isOverlaySubtitleEnabled.toggle()
-        if subtitleViewModel.isOverlaySubtitleEnabled {
-            Task {
-                await playerViewModel.selectSubtitleTrack(id: nil)
-            }
+        if subtitleViewModel.isOverlaySubtitleEnabled { Task { await playerViewModel.selectSubtitleTrack(id: nil) } }
+    }
+
+    /// Single playback subtitle switch: shows the overlay cue bar when available,
+    /// otherwise falls back to the first embedded subtitle track; turns both off when visible.
+    func toggleSubtitleDisplay() async {
+        let overlayVisible = subtitleViewModel.isOverlaySubtitleEnabled && !subtitleViewModel.cues.isEmpty
+        let nativeSelected = playerViewModel.playbackState.currentSubtitleTrackId != nil
+            || playerViewModel.subtitleTracks.contains(where: \.isSelected)
+        if overlayVisible || nativeSelected {
+            subtitleViewModel.isOverlaySubtitleEnabled = false
+            if nativeSelected { await playerViewModel.selectSubtitleTrack(id: nil) }
+        } else if !subtitleViewModel.cues.isEmpty {
+            subtitleViewModel.isOverlaySubtitleEnabled = true
+            await playerViewModel.selectSubtitleTrack(id: nil)
+        } else if let track = playerViewModel.subtitleTracks.first {
+            await playerViewModel.selectSubtitleTrack(id: track.id)
         }
     }
 
-    func focusSubtitleSearch() {
-        if !isRightInspectorVisible {
-            isRightInspectorVisible = true
-        }
-        selectedInspectorTab = .subtitles
-        subtitleViewModel.focusSearch()
-    }
+    func focusSubtitleSearch() { isRightInspectorVisible = true; selectedInspectorTab = .subtitles; subtitleViewModel.focusSearch() }
 
     func importFilesAndFolders(urls: [URL]) async {
-        guard !urls.isEmpty else { return }
-
-        let subtitleURLs = urls.filter { MediaFileTypes.isSubtitleFile($0) }
-        let mediaOrDirURLs = urls.filter { !MediaFileTypes.isSubtitleFile($0) }
-
-        if mediaOrDirURLs.isEmpty, let firstSub = subtitleURLs.first {
-            await handleExternalSubtitleSelection(url: firstSub)
-            return
-        }
-
-        guard let importService else { return }
+        guard !urls.isEmpty, let importService else { return }
         do {
-            let imported = try await importService.importURLs(mediaOrDirURLs)
-            guard !imported.isEmpty else {
-                playerViewModel.errorMessage = "所选内容中未找到支持的视频文件（MP4/MKV/MOV/AVI/WebM）。"
-                return
-            }
-
-            if imported.count > 1 {
-                playlist = imported
-            } else if let single = imported.first, !playlist.contains(where: { $0.id == single.id }) {
-                playlist.append(single)
-            }
-
-            await loadRecentVideos()
-            if let first = imported.first {
-                await selectVideo(first)
-            }
-            if let firstSub = subtitleURLs.first {
-                await handleExternalSubtitleSelection(url: firstSub)
-            }
-        } catch {
-            playerViewModel.errorMessage = "导入视频失败：\(error.localizedDescription)"
-        }
+            let imported = try await importService.importURLs(urls)
+            guard !imported.isEmpty else { playerViewModel.errorMessage = "所选内容中未找到支持的视频文件（MP4/MKV/MOV/AVI/WebM）。"; return }
+            if imported.count > 1 { playlist = imported } else if let first = imported.first, !playlist.contains(where: { $0.id == first.id }) { playlist.append(first) }
+            await refreshLibrary()
+            if let first = imported.first { await selectVideo(first) }
+        } catch { playerViewModel.errorMessage = "导入视频失败：\(error.localizedDescription)" }
     }
 
     func selectVideo(_ video: VideoItem) async {
-        selectedVideo = video
-        await playerViewModel.open(video: video)
-        await subtitleViewModel.loadSubtitles(for: video)
+        selectionGeneration += 1; let gen = selectionGeneration; selectedVideo = video
+        await playerViewModel.open(video: video); guard gen == selectionGeneration else { return }
+        await subtitleViewModel.loadSubtitles(for: video); guard gen == selectionGeneration else { return }
         await analysisViewModel.loadAnalysis(for: video)
-        await loadRecentVideos()
+    }
+
+    func openVideo(_ video: VideoItem, inspectorTab: InspectorTab) async {
+        isRightInspectorVisible = true; selectedInspectorTab = inspectorTab; await selectVideo(video)
+    }
+
+    func startTranscription(for video: VideoItem, forceRegenerate: Bool = false) async {
+        guard let url = importService?.resolveURL(for: video) else { subtitleViewModel.lastError = "找不到视频文件：\(video.filePath)"; return }
+        await subtitleViewModel.generateSubtitles(for: video, videoURL: url, forceRegenerate: forceRegenerate); await refreshLibraryBadge(for: video.id)
+    }
+
+    func startChaptersGeneration(for video: VideoItem) async {
+        guard let (cues, lang) = await loadSubtitlesPayload(for: video) else { return }
+        await analysisViewModel.requestChapterGeneration(for: video, cues: cues, language: lang); await refreshLibraryBadge(for: video.id)
+    }
+
+    func startSummaryGeneration(for video: VideoItem) async {
+        guard let (cues, lang) = await loadSubtitlesPayload(for: video) else { return }
+        await analysisViewModel.requestSummaryGeneration(for: video, cues: cues, language: lang); await refreshLibraryBadge(for: video.id)
+    }
+
+    private func loadSubtitlesPayload(for video: VideoItem) async -> ([SubtitleCue], String)? {
+        guard let subtitleRepository, let track = try? await subtitleRepository.fetchActiveTrack(videoId: video.id) else { return nil }
+        let cues = (try? await subtitleRepository.fetchCues(trackId: track.id)) ?? []
+        return cues.isEmpty ? nil : (cues, track.language)
     }
 
     func startTranscriptionForSelectedVideo(forceRegenerate: Bool = false) async {
-        guard let selectedVideo else { return }
-        guard let playableURL = importService?.resolveURL(for: selectedVideo) else {
-            subtitleViewModel.lastError = "找不到视频文件：\(selectedVideo.filePath)"
-            return
-        }
-        await subtitleViewModel.generateSubtitles(
-            for: selectedVideo,
-            videoURL: playableURL,
-            forceRegenerate: forceRegenerate
-        )
+        if let selectedVideo { await startTranscription(for: selectedVideo, forceRegenerate: forceRegenerate) }
     }
 
     func retryJob(_ job: AIJob) async {
-        guard let video = try? await videoRepository?.fetch(id: job.videoId) else {
-            return
+        guard let video = try? await videoRepository?.fetch(id: job.videoId), !video.isRemoved else { return }
+        if job.jobType == .asr {
+            guard let url = importService?.resolveURL(for: video) else { return }
+            await subtitleViewModel.retryJob(job, video: video, videoURL: url)
+        } else if [.summarize, .chapters, .chapterSummary, .qa].contains(job.jobType) {
+            guard let (cues, lang) = await loadSubtitlesPayload(for: video) else { analysisViewModel.lastError = "没有可用字幕，无法重试 AI 任务。"; return }
+            let jobChapters = (try? await analysisRepository?.fetchChapters(videoId: video.id)) ?? []
+            await analysisViewModel.retryJob(job, video: video, cues: cues, chapters: jobChapters, language: lang)
         }
-        switch job.jobType {
-        case .asr:
-            guard let playableURL = importService?.resolveURL(for: video) else {
-                return
-            }
-            await subtitleViewModel.retryJob(job, video: video, videoURL: playableURL)
-        case .summarize, .chapters:
-            let cues = subtitleViewModel.cues
-            let lang = subtitleViewModel.activeTrack?.language ?? subtitleViewModel.selectedLanguage
-            await analysisViewModel.retryJob(job, video: video, cues: cues, language: lang)
-        default:
-            break
-        }
+        await refreshLibraryBadge(for: video.id)
     }
 
     func jumpToPreviousChapter() async {
-        let posMs = playerViewModel.displayedPositionMs
-        guard let chapter = analysisViewModel.previousChapter(fromMs: posMs) else { return }
-        await playerViewModel.seek(toMs: chapter.startMs)
+        if let ch = analysisViewModel.previousChapter(fromMs: playerViewModel.displayedPositionMs) { await playerViewModel.seek(toMs: ch.startMs) }
     }
 
     func jumpToNextChapter() async {
-        let posMs = playerViewModel.displayedPositionMs
-        guard let chapter = analysisViewModel.nextChapter(fromMs: posMs) else { return }
-        await playerViewModel.seek(toMs: chapter.startMs)
+        if let ch = analysisViewModel.nextChapter(fromMs: playerViewModel.displayedPositionMs) { await playerViewModel.seek(toMs: ch.startMs) }
     }
 
-    func openLLMSettings() {
-        openSettings(tab: .llm)
-    }
+    func openLLMSettings() { openSettings(tab: .llm) }
 
     func openSettings(tab: AppSettingsTab? = nil) {
-        if let tab {
-            selectedSettingsTab = tab
-        }
+        if let tab { selectedSettingsTab = tab }
         subtitleViewModel.refreshRuntimeStatus()
         Task { await analysisViewModel.refreshAPIKeyState() }
         subtitleViewModel.isSettingsSheetPresented = true
     }
 
-    func playNext() async {
-        let source = playlist.isEmpty ? recentVideos : playlist
-        guard !source.isEmpty else { return }
-        guard let currentId = selectedVideo?.id,
-              let index = source.firstIndex(where: { $0.id == currentId }) else {
-            await selectVideo(source[0])
-            return
-        }
-        let nextIndex = (index + 1) % source.count
-        await selectVideo(source[nextIndex])
+    func playNext() async { await stepPlayback(offset: 1) }
+    func playPrevious() async { await stepPlayback(offset: -1) }
+
+    private func stepPlayback(offset: Int) async {
+        let source = playbackQueue; guard !source.isEmpty else { return }
+        guard let currentId = selectedVideo?.id, let idx = source.firstIndex(where: { $0.id == currentId }) else { await selectVideo(source[0]); return }
+        await selectVideo(source[(idx + offset + source.count) % source.count])
     }
 
-    func playPrevious() async {
-        let source = playlist.isEmpty ? recentVideos : playlist
-        guard !source.isEmpty else { return }
-        guard let currentId = selectedVideo?.id,
-              let index = source.firstIndex(where: { $0.id == currentId }) else {
-            await selectVideo(source[0])
-            return
-        }
-        let prevIndex = (index - 1 + source.count) % source.count
-        await selectVideo(source[prevIndex])
-    }
-
-    func removeRecentVideo(_ video: VideoItem) async {
+    func removeVideoFromLibrary(_ video: VideoItem) async {
         if selectedVideo?.id == video.id {
-            selectedVideo = nil
-            await playerViewModel.stop()
-            await subtitleViewModel.loadSubtitles(for: nil)
-            await analysisViewModel.loadAnalysis(for: nil)
+            selectionGeneration += 1; selectedVideo = nil
+            await playerViewModel.stop(); await subtitleViewModel.loadSubtitles(for: nil); await analysisViewModel.loadAnalysis(for: nil)
         }
-        playlist.removeAll { $0.id == video.id }
-        try? await videoRepository?.delete(id: video.id)
-        await loadRecentVideos()
+        if selectedLibraryVideoId == video.id { selectedLibraryVideoId = nil }
+        playlist.removeAll { $0.id == video.id }; allVideos.removeAll { $0.id == video.id }; libraryBadges.removeValue(forKey: video.id)
+        rebuildAllDerivedState()
+        try? await videoRepository?.setRemoved(videoId: video.id, isRemoved: true)
+        if let jobs = try? await jobQueue?.listJobs(videoId: video.id) {
+            for job in jobs where job.status == .queued || job.status == .running {
+                await jobQueue?.cancel(jobId: job.id)
+            }
+        }
     }
 
     func revealInFinder(_ video: VideoItem) {
-        if let url = importService?.resolveURL(for: video) {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        } else {
-            let url = URL(fileURLWithPath: video.filePath)
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
+        NSWorkspace.shared.activateFileViewerSelecting([importService?.resolveURL(for: video) ?? URL(fileURLWithPath: video.filePath)])
     }
 
-    func handleAppWillTerminate() async {
-        shortcutMonitor.stop()
-        await playerViewModel.persistCurrentProgressNow()
-    }
+    func handleAppWillTerminateSync() { shortcutMonitor.stop(); directoryWatcher.stop(); playerViewModel.persistProgressSynchronously() }
 
-    private func wireTimelineAndChapters() {
-        playerViewModel.onPositionChanged = { [weak self] positionMs in
-            self?.subtitleViewModel.updatePlaybackPosition(ms: positionMs)
-            self?.analysisViewModel.updatePlaybackPosition(ms: positionMs)
-        }
-        playerViewModel.onNativeSubtitleTrackSelected = { [weak self] trackId in
-            if trackId != nil {
-                self?.subtitleViewModel.isOverlaySubtitleEnabled = false
-            }
-        }
-        analysisViewModel.onChaptersChanged = { [weak self] updatedChapters in
-            self?.playerViewModel.chapters = updatedChapters
-        }
-    }
-
-    private func handleExternalSubtitleSelection(url: URL) async {
-        if url.pathExtension.lowercased() == "srt", let selectedVideo {
-            await subtitleViewModel.importExternalSRT(url: url, for: selectedVideo)
-            subtitleViewModel.isOverlaySubtitleEnabled = true
-            await playerViewModel.selectSubtitleTrack(id: nil)
-        } else {
-            subtitleViewModel.isOverlaySubtitleEnabled = false
-            await playerViewModel.loadExternalSubtitle(url: url)
-        }
+    private func wireCallbacks() {
+        playerViewModel.onPositionChanged = { [weak self] pos in self?.subtitleViewModel.updatePlaybackPosition(ms: pos); self?.analysisViewModel.updatePlaybackPosition(ms: pos) }
+        playerViewModel.onNativeSubtitleTrackSelected = { [weak self] id in if id != nil { self?.subtitleViewModel.isOverlaySubtitleEnabled = false } }
+        playerViewModel.onVideoMetadataUpdated = { [weak self] updated in self?.syncVideoIntoLibrary(updated) }
+        analysisViewModel.onChaptersChanged = { [weak self] ch in self?.playerViewModel.chapters = ch }
+        jobHUDViewModel.onJobsChanged = { [weak self] in self?.rebuildJobLookups() }
+        jobHUDViewModel.onJobTerminal = { [weak self] vid in Task { await self?.refreshLibraryBadge(for: vid) } }
     }
 
     private func startKeyboardShortcuts() {
         shortcutMonitor.start(
-            onTogglePlayPause: { [weak self] in
-                guard let self else { return }
-                Task { await self.playerViewModel.togglePlayPause() }
-            },
-            onSeekRelative: { [weak self] deltaMs in
-                guard let self else { return }
-                Task { await self.playerViewModel.seekRelative(deltaMs: deltaMs) }
-            },
-            onPreviousChapter: { [weak self] in
-                guard let self else { return }
-                Task { await self.jumpToPreviousChapter() }
-            },
-            onNextChapter: { [weak self] in
-                guard let self else { return }
-                Task { await self.jumpToNextChapter() }
-            },
-            onStepRate: { [weak self] delta in
-                guard let self else { return }
-                Task { await self.playerViewModel.stepRate(delta: delta) }
-            },
-            onResetRate: { [weak self] in
-                guard let self else { return }
-                Task { await self.playerViewModel.setRate(1.0) }
-            },
-            onToggleMute: { [weak self] in
-                guard let self else { return }
-                Task { await self.playerViewModel.toggleMute() }
-            },
-            onToggleFullscreen: { [weak self] in
-                self?.toggleFullscreen()
-            }
+            isPlayerActive: { [weak self] in self?.selectedVideo != nil },
+            onTogglePlayPause: { [weak self] in guard let self else { return }; Task { await self.playerViewModel.togglePlayPause() } },
+            onSeekRelative: { [weak self] ms in guard let self else { return }; Task { await self.playerViewModel.seekRelative(deltaMs: ms) } },
+            onPreviousChapter: { [weak self] in guard let self else { return }; Task { await self.jumpToPreviousChapter() } },
+            onNextChapter: { [weak self] in guard let self else { return }; Task { await self.jumpToNextChapter() } },
+            onStepRate: { [weak self] d in guard let self else { return }; Task { await self.playerViewModel.stepRate(delta: d) } },
+            onResetRate: { [weak self] in guard let self else { return }; Task { await self.playerViewModel.setRate(1.0) } },
+            onToggleMute: { [weak self] in guard let self else { return }; Task { await self.playerViewModel.toggleMute() } },
+            onToggleFullscreen: { [weak self] in self?.toggleFullscreen() },
+            shortcutBindings: { [weak self] in self?.playbackShortcuts ?? .defaults },
+            onLibraryNavigate: { [weak self] dir in self?.navigateLibrary(dir) },
+            onLibraryConfirm: { [weak self] in self?.confirmLibrarySelection() },
+            onLibraryEscape: { [weak self] in self?.handleLibraryEscape() ?? false }
         )
+    }
+
+    private var keyboardNavigableVideos: [VideoItem] {
+        let query = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard libraryFilter == .home && query.isEmpty else { return displayedLibraryVideos }
+        var seen: Set<UUID> = []
+        return (homeSections.continueWatching + homeSections.recentlyImported + homeSections.recentlyPlayed).filter { seen.insert($0.id).inserted }
+    }
+
+    func navigateLibrary(_ direction: LibraryNavigationDirection) {
+        let videos = keyboardNavigableVideos; guard !videos.isEmpty else { return }
+        guard let id = selectedLibraryVideoId, let idx = videos.firstIndex(where: { $0.id == id }) else { selectedLibraryVideoId = videos[0].id; return }
+        selectedLibraryVideoId = videos[min(videos.count - 1, max(0, idx + (direction == .left || direction == .up ? -1 : 1)))].id
+    }
+
+    func confirmLibrarySelection() {
+        if let id = selectedLibraryVideoId, let video = keyboardNavigableVideos.first(where: { $0.id == id }) { Task { await selectVideo(video) } }
+    }
+
+    func handleLibraryEscape() -> Bool {
+        if jobHUDViewModel.isPopoverPresented { jobHUDViewModel.isPopoverPresented = false; return true }
+        if !librarySearchQuery.isEmpty { librarySearchQuery = ""; return true }
+        if selectedLibraryVideoId != nil { selectedLibraryVideoId = nil; return true }
+        return false
     }
 }
 
-/// Fallback no-op repository used only if on-disk database initialization fails.
 private struct EmptyVideoRepository: VideoRepository {
     func upsert(_ video: VideoItem) async throws {}
     func fetch(id: UUID) async throws -> VideoItem? { nil }
     func fetch(contentHash: String) async throws -> VideoItem? { nil }
     func listRecent(limit: Int) async throws -> [VideoItem] { [] }
+    func listAll() async throws -> [VideoItem] { [] }
     func updatePlaybackProgress(videoId: UUID, positionMs: Int64, rate: Double, playedAt: Date) async throws {}
+    func setFavorite(videoId: UUID, isFavorite: Bool) async throws {}
+    func setRemoved(videoId: UUID, isRemoved: Bool) async throws {}
+    func updateThumbnail(videoId: UUID, thumbnailPath: String?) async throws {}
     func delete(id: UUID) async throws {}
 }

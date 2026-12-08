@@ -6,7 +6,7 @@ A modern, open-source (MIT) native macOS AI video player built with Swift 6, Swi
 
 - **Native Multi-Format Playback (`ChapReelPlayer`)**:
   - Hardware-accelerated playback for MP4, MKV, MOV, AVI, and WebM via dynamically linked `libmpv`.
-  - Drag-and-drop file/folder import, playlists, recent watch history, automatic resume-from-last-position, variable speed (`0.25x–4.0x`), audio/subtitle track switching, external subtitle loading (`SRT` / `VTT` / `ASS`), subtitle overlay font & offset styling, fullscreen, and floating always-on-top mini-player (PiP).
+  - Drag-and-drop file/folder import, playlists, recent watch history, automatic resume-from-last-position, variable speed (`0.25x–4.0x`) with customizable `X` / `C` / `Z` speed shortcuts, audio track switching, a one-click subtitle display toggle, subtitle overlay font & offset styling, fullscreen, and floating always-on-top mini-player (PiP).
 - **Offline Local ASR Subtitles (`ChapReelASR`)**:
   - Extracts 16kHz mono PCM audio via FFmpeg and transcribes locally on Apple Silicon (ANE / CoreML) via `whisperkit-cli` (with `whisper.cpp` adapter support).
   - Content-hash-based subtitle caching (avoids re-transcribing renamed or relocated copies), inline subtitle cue editing, real-time `O(log N)` timeline synchronization, keyword search, and export to `.srt`, `.vtt`, and `.txt`.
@@ -16,7 +16,7 @@ A modern, open-source (MIT) native macOS AI video player built with Swift 6, Swi
 - **Async Job Queue & Persistence (`ChapReelJobs` + `ChapReelPersistence`)**:
   - SQLite WAL database (`GRDB.swift`), heavy/light concurrency scheduling, cooperative task cancellation, failure retry from the toolbar Job HUD, and interrupted-job recovery on launch.
 - **Privacy & Appearance**:
-  - API keys are stored strictly in macOS Keychain (`Security.framework`), never in SQLite or `UserDefaults`.
+  - API keys are stored in a user-only (`0600`) local file (`~/Library/Application Support/ChapReel/secrets.json`) via `FileSecretStore`, never in SQLite or `UserDefaults`.
   - Local video and audio files are never uploaded; sending subtitle text to non-local cloud LLM endpoints requires explicit user confirmation.
   - Supports System, Light, and Dark appearance modes (`外观主题`).
 
@@ -26,7 +26,7 @@ A modern, open-source (MIT) native macOS AI video player built with Swift 6, Swi
 - `ChapReelPersistence`: SQLite database (`WAL` mode, foreign keys, `v1_initial` migrations) and GRDB repositories.
 - `ChapReelPlayer`: `LibMPVEngine` (`vo=libmpv` embedded + headless modes), `MPVOpenGLLayer` (`CAOpenGLLayer`), and `MediaImportService`.
 - `ChapReelASR`: `FFmpegAudioExtractor`, `WhisperKitCLIEngine`, `WhisperCppEngine`, `ASRModelManager`, and `TranscriptionPipeline`.
-- `ChapReelAI`: `OpenAICompatibleProvider`, `AnthropicProvider`, `LLMProviderFactory`, `KeychainSecretStore`, `TranscriptChunker`, `LLMJSONExtractor`, and `VideoAnalysisPipeline`.
+- `ChapReelAI`: `OpenAICompatibleProvider`, `AnthropicProvider`, `LLMProviderFactory`, `FileSecretStore`, `TranscriptChunker`, `LLMJSONExtractor`, and `VideoAnalysisPipeline`.
 - `ChapReelJobs`: Actor-isolated `JobQueue` with heavy/light concurrency limits and live `AsyncStream` progress events.
 - `ChapReelApp`: macOS 14.0+ native three-column SwiftUI + AppKit window shell.
 

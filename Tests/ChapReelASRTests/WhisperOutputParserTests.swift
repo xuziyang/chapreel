@@ -67,4 +67,36 @@ struct WhisperOutputParserTests {
         #expect(ASRModelPreset.recommended(forPhysicalMemoryBytes: 16 * gib) == .small)
         #expect(ASRModelPreset.recommended(forPhysicalMemoryBytes: 32 * gib) == .largeV3Turbo)
     }
+
+    @Test("WhisperKit CLI arguments adapt to the installed CLI interface")
+    func whisperKitCLIArguments() {
+        let models = URL(fileURLWithPath: "/tmp/models")
+        let reports = URL(fileURLWithPath: "/tmp/reports")
+
+        let legacy = WhisperKitCLIEngine.transcribeArguments(
+            audioPath: "/tmp/audio.wav",
+            modelPreset: .largeV3Turbo,
+            modelCacheDirectory: models,
+            reportDirectory: reports,
+            language: "zh",
+            supportsModelPrefix: false
+        )
+        #expect(legacy.contains("openai_whisper-large-v3_turbo"))
+        #expect(!legacy.contains("--model-prefix"))
+        #expect(legacy.contains("--language"))
+
+        let modern = WhisperKitCLIEngine.transcribeArguments(
+            audioPath: "/tmp/audio.wav",
+            modelPreset: .largeV3Turbo,
+            modelCacheDirectory: models,
+            reportDirectory: reports,
+            language: nil,
+            supportsModelPrefix: true
+        )
+        #expect(modern.contains("whisper-large-v3_turbo"))
+        #expect(!modern.contains("openai_whisper-large-v3_turbo"))
+        #expect(modern.contains("--model-prefix"))
+        #expect(modern.contains("openai"))
+        #expect(!modern.contains("--language"))
+    }
 }

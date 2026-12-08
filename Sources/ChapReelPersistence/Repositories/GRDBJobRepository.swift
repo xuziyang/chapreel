@@ -24,28 +24,37 @@ public final class GRDBJobRepository: JobRepository, Sendable {
         progress: Double,
         errorMessage: String?
     ) async throws {
-        let clampedProgress = min(1.0, max(0.0, progress))
+        let clampedProgress = PersistenceHelpers.clampProgress(progress)
         let now = Date()
         try await database.dbWriter.write { db in
-            try db.execute(
-                sql: """
-                    UPDATE ai_jobs
-                    SET status = ?,
-                        stage_label = ?,
-                        progress = ?,
-                        error_message = ?,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                arguments: [
-                    status.rawValue,
-                    stageLabel,
-                    clampedProgress,
-                    errorMessage,
-                    now,
-                    jobId.uuidString
-                ]
-            )
+            // Never allow non-terminal progress writes to resurrect a terminal job.
+            if status == .running || status == .queued {
+                try db.execute(
+                    sql: """
+                        UPDATE ai_jobs
+                        SET status = ?,
+                            stage_label = ?,
+                            progress = ?,
+                            error_message = ?,
+                            updated_at = ?
+                        WHERE id = ? AND status IN ('queued', 'running')
+                        """,
+                    arguments: [status.rawValue, stageLabel, clampedProgress, errorMessage, now, jobId.uuidString]
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                        UPDATE ai_jobs
+                        SET status = ?,
+                            stage_label = ?,
+                            progress = ?,
+                            error_message = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                    arguments: [status.rawValue, stageLabel, clampedProgress, errorMessage, now, jobId.uuidString]
+                )
+            }
         }
     }
 
@@ -57,6 +66,8 @@ public final class GRDBJobRepository: JobRepository, Sendable {
                     UPDATE ai_jobs
                     SET retry_count = retry_count + 1,
                         status = ?,
+                        stage_label = NULL,
+                        progress = 0.0,
                         error_message = NULL,
                         updated_at = ?
                     WHERE id = ?
@@ -74,22 +85,22 @@ public final class GRDBJobRepository: JobRepository, Sendable {
 
     public func list(videoId: UUID) async throws -> [AIJob] {
         try await database.dbWriter.read { db in
-            let records = try AIJobRecord
+            try AIJobRecord
                 .filter(Column("video_id") == videoId.uuidString)
                 .order(Column("created_at").desc)
                 .fetchAll(db)
-            return try records.map { try $0.toDomain() }
+                .map { try $0.toDomain() }
         }
     }
 
     public func listActive() async throws -> [AIJob] {
         try await database.dbWriter.read { db in
             let activeStatuses = [AIJobStatus.queued.rawValue, AIJobStatus.running.rawValue]
-            let records = try AIJobRecord
+            return try AIJobRecord
                 .filter(activeStatuses.contains(Column("status")))
                 .order(Column("created_at").asc)
                 .fetchAll(db)
-            return try records.map { try $0.toDomain() }
+                .map { try $0.toDomain() }
         }
     }
 

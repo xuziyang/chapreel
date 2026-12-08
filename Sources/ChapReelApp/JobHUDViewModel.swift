@@ -8,49 +8,16 @@ import Observation
 @Observable
 final class JobHUDViewModel {
     var jobs: [AIJob] = []
-    var isPopoverPresented: Bool = false
+    var isPopoverPresented = false
+    var onJobTerminal: ((UUID) -> Void)?
+    var onJobsChanged: (() -> Void)?
 
     private let jobQueue: JobQueue?
     private let jobRepository: (any JobRepository)?
     private var eventTask: Task<Void, Never>?
 
     init(jobQueue: JobQueue?, jobRepository: (any JobRepository)?) {
-        self.jobQueue = jobQueue
-        self.jobRepository = jobRepository
-        startObserving()
-    }
-
-    var activeJobs: [AIJob] {
-        jobs.filter { $0.status == .running || $0.status == .queued }
-    }
-
-    var activeJob: AIJob? {
-        activeJobs.first { $0.status == .running } ?? activeJobs.first
-    }
-
-    var hasRunningJobs: Bool {
-        !activeJobs.isEmpty
-    }
-
-    var toolbarLabel: String {
-        guard let activeJob else { return "AI 空闲" }
-        let stage = activeJob.stageLabel ?? "处理中"
-        let pct = Int((activeJob.progress * 100).rounded())
-        return "\(stage) \(pct)%"
-    }
-
-    func loadInitialJobs() async {
-        guard let jobQueue else { return }
-        if let active = try? await jobQueue.listActiveJobs() {
-            jobs = active
-        }
-    }
-
-    func cancel(jobId: UUID) async {
-        await jobQueue?.cancel(jobId: jobId)
-    }
-
-    private func startObserving() {
+        self.jobQueue = jobQueue; self.jobRepository = jobRepository
         guard let jobQueue else { return }
         eventTask = Task { [weak self] in
             let stream = await jobQueue.makeEventStream()
@@ -61,21 +28,26 @@ final class JobHUDViewModel {
         }
     }
 
-    private func apply(_ event: JobProgressEvent) async {
-        if let index = jobs.firstIndex(where: { $0.id == event.jobId }) {
-            jobs[index].status = event.status
-            jobs[index].stageLabel = event.stageLabel
-            jobs[index].progress = event.progress
-            jobs[index].errorMessage = event.errorMessage
-            jobs[index].updatedAt = Date()
-            return
-        }
+    var activeJobs: [AIJob] { jobs.filter { $0.status == .running || $0.status == .queued } }
+    func cancel(jobId: UUID) async { await jobQueue?.cancel(jobId: jobId) }
 
-        if let fetched = try? await jobRepository?.fetch(id: event.jobId) {
+    func loadInitialJobs() async {
+        guard let active = try? await jobQueue?.listActiveJobs() else { return }
+        jobs = active; onJobsChanged?()
+    }
+
+    private func apply(_ event: JobProgressEvent) async {
+        let isTerminal = event.status == .completed || event.status == .failed || event.status == .cancelled
+        if let idx = jobs.firstIndex(where: { $0.id == event.jobId }) {
+            jobs[idx].status = event.status; jobs[idx].stageLabel = event.stageLabel
+            jobs[idx].progress = event.progress; jobs[idx].errorMessage = event.errorMessage; jobs[idx].updatedAt = Date()
+            onJobsChanged?()
+            if isTerminal { onJobTerminal?(jobs[idx].videoId) }
+        } else if let fetched = try? await jobRepository?.fetch(id: event.jobId) {
             jobs.insert(fetched, at: 0)
-            if jobs.count > 20 {
-                jobs = Array(jobs.prefix(20))
-            }
+            if jobs.count > 20 { jobs = Array(jobs.prefix(20)) }
+            onJobsChanged?()
+            if isTerminal { onJobTerminal?(fetched.videoId) }
         }
     }
 }

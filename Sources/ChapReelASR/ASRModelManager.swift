@@ -9,10 +9,6 @@ public struct ASRRuntimeStatus: Equatable, Sendable {
     public var cacheDirectory: URL
     public var cacheSizeBytes: Int64
 
-    public var isWhisperKitAvailable: Bool {
-        whisperKitCLIPath != nil
-    }
-
     public init(
         whisperKitCLIPath: String?,
         whisperCppPath: String?,
@@ -46,10 +42,7 @@ public final class ASRModelManager: Sendable {
         if let cacheDirectory {
             self.cacheDirectory = cacheDirectory
         } else {
-            let appSupport = FileManager.default.urls(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask
-            ).first!
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.cacheDirectory = appSupport
                 .appendingPathComponent("ChapReel", isDirectory: true)
                 .appendingPathComponent("Models", isDirectory: true)
@@ -60,50 +53,36 @@ public final class ASRModelManager: Sendable {
         self.explicitFFmpegPath = ffmpegPath
     }
 
+    public func locateWhisperKitCLI() -> String? {
+        locateExecutable(explicit: explicitWhisperKitPath, candidates: [
+            "/opt/homebrew/bin/whisperkit-cli",
+            "/usr/local/bin/whisperkit-cli"
+        ])
+    }
+
     public func detectRuntimes() -> ASRRuntimeStatus {
-        let whisperKit = locateExecutable(
-            explicit: explicitWhisperKitPath,
-            candidates: [
-                "/opt/homebrew/bin/whisperkit-cli",
-                "/usr/local/bin/whisperkit-cli"
-            ]
-        )
-        let whisperCpp = locateExecutable(
-            explicit: explicitWhisperCppPath,
-            candidates: [
+        ASRRuntimeStatus(
+            whisperKitCLIPath: locateWhisperKitCLI(),
+            whisperCppPath: locateExecutable(explicit: explicitWhisperCppPath, candidates: [
                 "/opt/homebrew/bin/whisper-cli",
                 "/usr/local/bin/whisper-cli",
                 "/opt/homebrew/bin/whisper-cpp"
-            ]
-        )
-        let ffmpeg = FFmpegAudioExtractor.locateFFmpeg(explicitPath: explicitFFmpegPath)
-        let recommended = ASRModelPreset.recommended(
-            forPhysicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
-        )
-        let cacheBytes = computeDirectorySize(cacheDirectory)
-
-        return ASRRuntimeStatus(
-            whisperKitCLIPath: whisperKit,
-            whisperCppPath: whisperCpp,
-            ffmpegPath: ffmpeg,
-            recommendedPreset: recommended,
+            ]),
+            ffmpegPath: FFmpegAudioExtractor.locateFFmpeg(explicitPath: explicitFFmpegPath),
+            recommendedPreset: ASRModelPreset.recommended(forPhysicalMemoryBytes: ProcessInfo.processInfo.physicalMemory),
             cacheDirectory: cacheDirectory,
-            cacheSizeBytes: cacheBytes
+            cacheSizeBytes: computeDirectorySize(cacheDirectory)
         )
     }
 
     public func clearModelCache() throws {
-        guard FileManager.default.fileExists(atPath: cacheDirectory.path) else {
-            return
-        }
+        guard FileManager.default.fileExists(atPath: cacheDirectory.path) else { return }
         try FileManager.default.removeItem(at: cacheDirectory)
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     }
 
     private func locateExecutable(explicit: String?, candidates: [String]) -> String? {
-        if let explicit, FileManager.default.isExecutableFile(atPath: explicit) {
-            return explicit
-        }
+        if let explicit, FileManager.default.isExecutableFile(atPath: explicit) { return explicit }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
@@ -112,17 +91,12 @@ public final class ASRModelManager: Sendable {
             at: directory,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
-        ) else {
-            return 0
-        }
+        ) else { return 0 }
 
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
             guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true,
-                  let size = values.fileSize else {
-                continue
-            }
+                  values.isRegularFile == true, let size = values.fileSize else { continue }
             total += Int64(size)
         }
         return total

@@ -140,6 +140,27 @@ struct LLMProvidersTests {
         }
     }
 
+    @Test("OpenAICompatibleProvider falls back to reasoning_content when content is empty")
+    func openAIReasoningFallback() async throws {
+        let transport = MockHTTPTransport()
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: [
+                "choices": [
+                    ["message": ["content": "", "reasoning_content": "OK"]]
+                ]
+            ]
+        )
+
+        let provider = OpenAICompatibleProvider(
+            configuration: .ollamaDefault,
+            apiKey: nil,
+            transport: transport
+        )
+        let result = try await provider.complete(LLMRequest(userPrompt: "ping", model: "deepseek-v4.1-flash"))
+        #expect(result == "OK")
+    }
+
     @Test("AnthropicProvider sends required headers and joins text content blocks")
     func anthropicCompletionAndFactory() async throws {
         let transport = MockHTTPTransport()
@@ -156,7 +177,7 @@ struct LLMProvidersTests {
         let secretStore = InMemorySecretStore()
         try await secretStore.saveSecret(
             "sk-ant-secret",
-            forAccount: KeychainSecretStore.accountName(for: .anthropic)
+            forAccount: FileSecretStore.accountName(for: .anthropic)
         )
 
         let provider = try await LLMProviderFactory.makeProvider(
@@ -178,5 +199,76 @@ struct LLMProvidersTests {
         #expect(recorded[0].url?.absoluteString == "https://api.anthropic.com/v1/messages")
         #expect(recorded[0].headers["x-api-key"] == "sk-ant-secret")
         #expect(recorded[0].headers["anthropic-version"] == "2023-06-01")
+    }
+
+    @Test("FileSecretStore persists secrets with 0600 permissions and handles lifecycle")
+    func fileSecretStoreLifecycleAndPermissions() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("chapreel-secret-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("ChapReel/secrets.json", isDirectory: false)
+        let store = FileSecretStore(fileURL: fileURL)
+        let openAIAccount = FileSecretStore.accountName(for: .openAICompatible)
+        let anthropicAccount = FileSecretStore.accountName(for: .anthropic)
+
+        // Reading when file does not exist returns nil and does not create the file.
+        #expect(try await store.readSecret(forAccount: openAIAccount) == nil)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        try await store.deleteSecret(forAccount: openAIAccount)
+
+        // Saving trims whitespace, sets 0600 permissions, and preserves multiple accounts.
+        try await store.saveSecret("  sk-openai-1  \n", forAccount: openAIAccount)
+        try await store.saveSecret("sk-anthropic-1", forAccount: anthropicAccount)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue
+        #expect(permissions == 0o600)
+
+        let reloadedStore = FileSecretStore(fileURL: fileURL)
+        #expect(try await reloadedStore.readSecret(forAccount: openAIAccount) == "sk-openai-1")
+        #expect(try await reloadedStore.readSecret(forAccount: anthropicAccount) == "sk-anthropic-1")
+
+        // Updating one account keeps the other intact.
+        try await reloadedStore.saveSecret("sk-openai-2", forAccount: openAIAccount)
+        #expect(try await reloadedStore.readSecret(forAccount: openAIAccount) == "sk-openai-2")
+        #expect(try await reloadedStore.readSecret(forAccount: anthropicAccount) == "sk-anthropic-1")
+
+        // Deleting one account removes only that key.
+        try await reloadedStore.deleteSecret(forAccount: openAIAccount)
+        #expect(try await reloadedStore.readSecret(forAccount: openAIAccount) == nil)
+        #expect(try await reloadedStore.readSecret(forAccount: anthropicAccount) == "sk-anthropic-1")
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Saving whitespace-only deletes the last key and removes the file.
+        try await reloadedStore.saveSecret("   \n ", forAccount: anthropicAccount)
+        #expect(try await reloadedStore.readSecret(forAccount: anthropicAccount) == nil)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test("FileSecretStore throws corruptedData on malformed JSON")
+    func fileSecretStoreCorruptedJSON() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("chapreel-secret-store-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let fileURL = tempDir.appendingPathComponent("secrets.json", isDirectory: false)
+        try Data("{not-valid-json".utf8).write(to: fileURL)
+
+        let store = FileSecretStore(fileURL: fileURL)
+        do {
+            _ = try await store.readSecret(forAccount: FileSecretStore.accountName(for: .openAICompatible))
+            Issue.record("Expected SecretStoreError.corruptedData")
+        } catch let error as SecretStoreError {
+            if case .corruptedData = error {
+                // Expected
+            } else {
+                Issue.record("Unexpected SecretStoreError: \(error)")
+            }
+        }
     }
 }

@@ -8,7 +8,7 @@ public enum LLMProviderFactory {
         secretStore: any SecretStore,
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) async throws -> any LLMProvider {
-        let account = KeychainSecretStore.accountName(for: configuration.kind)
+        let account = FileSecretStore.accountName(for: configuration.kind)
         let apiKey = try await secretStore.readSecret(forAccount: account)
         return makeProvider(
             configuration: configuration,

@@ -16,7 +16,7 @@ Keep dependencies acyclic and business logic decoupled from SwiftUI views:
 - `Sources/ChapReelPersistence/`: `AppDatabase` (GRDB WAL mode, `PRAGMA foreign_keys = ON`, migrations), `PersistenceRecords`, and `GRDB*Repository` implementations.
 - `Sources/ChapReelPlayer/`: `LibMPVEngine` (`vo=libmpv` embedded + headless modes), `MPVVideoView.swift`, and `MediaImportService`.
 - `Sources/ChapReelASR/`: `FFmpegAudioExtractor`, `ASRModelManager`, `WhisperOutputParser`, `WhisperKitCLIEngine`, `WhisperCppEngine`, and `TranscriptionPipeline`.
-- `Sources/ChapReelAI/`: `LLMConfiguration`, `HTTPTransport`, `KeychainSecretStore` / `InMemorySecretStore`, `OpenAICompatibleProvider`, `AnthropicProvider`, `LLMProviderFactory`, `TranscriptChunker` / `LLMJSONExtractor`, and `VideoAnalysisPipeline`.
+- `Sources/ChapReelAI/`: `LLMConfiguration`, `HTTPTransport`, `FileSecretStore` / `InMemorySecretStore`, `OpenAICompatibleProvider`, `AnthropicProvider`, `LLMProviderFactory`, `TranscriptChunker` / `LLMJSONExtractor`, and `VideoAnalysisPipeline`.
 - `Sources/ChapReelJobs/`: Actor-isolated `JobQueue` (heavy limit = 1, light limit = 2) with broadcast `AsyncStream<JobProgressEvent>`, cooperative cancellation, and crash recovery.
 - `Sources/ChapReelApp/`: macOS SwiftUI + AppKit shell (`ChapReelApp`, `AppState`, `PlayerViewModel`, `SubtitleViewModel`, `AnalysisViewModel`, `JobHUDViewModel`, `KeyboardShortcutMonitor`, `Views/`).
 
@@ -61,7 +61,7 @@ PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig:/opt/homebrew/opt/libarchive/lib/pkg
 
 - **License Hygiene**: Keep ChapReel strictly **MIT** with dynamically linked `libmpv` (**LGPL-2.1+**). Never introduce GPL-licensed dependencies or code.
 - **Privacy by Default**: Never upload local video or audio files. Only subtitle text is sent to LLMs, and remote endpoints (`!LLMConfiguration.isLocalEndpoint`) must remain gated by explicit user consent (`CloudConsentSheet` / `isCloudConsentRemembered`).
-- **Secrets**: Store API keys exclusively in macOS Keychain via `KeychainSecretStore` (`Security.framework`), never in SQLite or `UserDefaults`.
+- **Secrets**: Store API keys in a user-only (`0600`) local file via `FileSecretStore` (`~/Library/Application Support/ChapReel/secrets.json`), never in SQLite or `UserDefaults`.
 - **Database Evolution**: Add new schema changes strictly via additive `DatabaseMigrator` migrations in `AppDatabase.swift` (do not mutate shipped `v1_initial`). Preserve `.manual` chapters whenever regenerating `.ai` chapters.
 
 ## 6. Verification Checklist

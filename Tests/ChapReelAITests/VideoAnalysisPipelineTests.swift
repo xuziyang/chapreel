@@ -218,4 +218,339 @@ struct VideoAnalysisPipelineTests {
         #expect(markdown.contains("## Chapters"))
         #expect(markdown.contains("Wrap Up"))
     }
+
+    @Test("Chapter generation retries with a larger completion budget after a malformed response")
+    func chaptersRetriesWithLargerBudget() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 6, durationMs: 120_000)
+
+        let malformed = #"{"chapters": [{"title": "Introduction", "cue_seq": 1"#
+        let valid = #"{"chapters": [{"title": "Introduction", "cue_seq": 1}]}"#
+        let provider = StubLLMProvider(responses: [malformed, valid])
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "stub-model"
+        )
+
+        let chapters = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        #expect(chapters.count == 1)
+
+        let requests = await provider.receivedRequests
+        #expect(requests.count == 2)
+        #expect(requests[0].maxTokens == nil)
+        #expect(requests[1].maxTokens == 8192)
+    }
+
+    @Test("Chapter summary updates one chapter, keeps manual source, and leaves the others untouched")
+    func chapterSummaryUpdatesOnlyTheRequestedChapter() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 4, durationMs: 120_000)
+
+        let target = Chapter(
+            videoId: video.id,
+            source: .manual,
+            seq: 1,
+            title: "Actors",
+            summary: "one line",
+            startMs: 0,
+            endMs: 36_000
+        )
+        let other = Chapter(
+            videoId: video.id,
+            source: .ai,
+            seq: 2,
+            title: "Later",
+            summary: "keep me",
+            startMs: 36_000,
+            endMs: 120_000
+        )
+        try await analysisRepo.upsertChapter(target)
+        try await analysisRepo.upsertChapter(other)
+
+        let provider = StubLLMProvider(responses: [
+            #"{"summary_markdown":"Actors isolate mutable state, then the chapter moves into tasks."}"#
+        ])
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "qwen2.5:14b"
+        )
+
+        let updated = try await pipeline.generateChapterSummaries(
+            video: video,
+            chapters: [target, other],
+            cues: cues,
+            language: "zh",
+            chapterId: target.id
+        )
+        let savedTarget = try #require(updated.first { $0.id == target.id })
+        let savedOther = try #require(updated.first { $0.id == other.id })
+        #expect(savedTarget.summary == "Actors isolate mutable state, then the chapter moves into tasks.")
+        #expect(savedTarget.source == .manual)
+        #expect(savedOther.summary == "keep me")
+        #expect(await provider.receivedRequests.count == 1)
+    }
+
+    @Test("Answers ground cue_seq, drop unknown cues, and clamp fallback timestamps")
+    func answerQuestionGroundsCitations() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 4, durationMs: 90_000)
+        let provider = StubLLMProvider(responses: [
+            """
+            {
+              "answer_markdown": "Actors isolate mutable state.",
+              "citations": [
+                {"cue_seq": 2, "quote": "actors"},
+                {"cue_seq": 99, "quote": "missing"},
+                {"start_ms": 999999, "quote": "tail"}
+              ]
+            }
+            """
+        ])
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "qwen2.5:14b"
+        )
+
+        let exchange = try await pipeline.answerQuestion(
+            video: video,
+            question: "What do actors do?",
+            cues: cues,
+            chapters: [],
+            language: "en"
+        )
+        #expect(exchange.answerMarkdown == "Actors isolate mutable state.")
+        #expect(exchange.citations.count == 2)
+        #expect(exchange.citations[0].startMs == cues[1].startMs)
+        #expect(exchange.citations[0].cueSeq == 2)
+        #expect(exchange.citations[1].startMs == 90_000)
+        #expect(exchange.citations[1].cueSeq == nil)
+    }
+
+    @Test("Question context prefers keyword hits and Chinese bigrams over unrelated lines")
+    func questionContextSelection() {
+        let trackId = UUID()
+        let english = [
+            SubtitleCue(
+                trackId: trackId,
+                seq: 1,
+                startMs: 0,
+                endMs: 10_000,
+                text: "The weather today is mild and cloudy over the wide bay."
+            ),
+            SubtitleCue(
+                trackId: trackId,
+                seq: 2,
+                startMs: 10_000,
+                endMs: 20_000,
+                text: "Swift actors isolate mutable state."
+            ),
+            SubtitleCue(
+                trackId: trackId,
+                seq: 3,
+                startMs: 20_000,
+                endMs: 30_000,
+                text: "Actor isolation prevents data races."
+            ),
+            SubtitleCue(
+                trackId: trackId,
+                seq: 4,
+                startMs: 30_000,
+                endMs: 40_000,
+                text: "This segment is about cooking a vegetable soup from scratch with onions."
+            )
+        ]
+        let selected = VideoAnalysisPipeline.selectCuesForQuestion(
+            question: "How do actors isolate state?",
+            cues: english,
+            chapters: [],
+            focusMs: nil,
+            maxCharacters: 110
+        )
+        let seqs = Set(selected.map(\.seq))
+        #expect(seqs.contains(2))
+        #expect(seqs.contains(3))
+        #expect(!seqs.contains(4))
+
+        let chinese = [
+            SubtitleCue(
+                trackId: trackId,
+                seq: 1,
+                startMs: 0,
+                endMs: 10_000,
+                text: "今天天气不错，我们先看一下目录。这里是一段完全无关的开场白内容。"
+            ),
+            SubtitleCue(
+                trackId: trackId,
+                seq: 2,
+                startMs: 10_000,
+                endMs: 20_000,
+                text: "演员隔离用来保护可变状态，避免数据竞争。"
+            )
+        ]
+        let chineseHits = VideoAnalysisPipeline.selectCuesForQuestion(
+            question: "演员隔离是什么",
+            cues: chinese,
+            chapters: [],
+            focusMs: nil,
+            maxCharacters: 50
+        )
+        #expect(chineseHits.map(\.seq) == [2])
+    }
+
+    @Test("Endpoint defaults tune chapter chunk budget and concurrency for local vs cloud")
+    func endpointDefaultsForChaptering() {
+        #expect(VideoAnalysisPipeline.defaultChapterChunkCharacters(isLocalEndpoint: true) == 20_000)
+        #expect(VideoAnalysisPipeline.defaultChapterChunkCharacters(isLocalEndpoint: false) == 48_000)
+        #expect(VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: true) == 1)
+        #expect(VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: false) == 4)
+    }
+
+    @Test("Multi-chunk generateChapters runs Map concurrently and skips Reduce when candidates are clean")
+    func multiChunkChaptersConcurrentAndSkipsReduce() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 16, durationMs: 360_000)
+        let chunks = TranscriptChunker.chunkForChaptering(cues: cues, maxCharactersPerChunk: 400, overlapBlockCount: 1)
+        #expect(chunks.count >= 4)
+        #expect(chunks[0].cues.count >= 3)
+
+        let seg1MidSeq = chunks[0].cues[2].seq
+        let seg2MidSeq = chunks[1].cues[chunks[1].cues.count - 1].seq
+        let segLastSeq = chunks.last!.cues.last!.seq
+
+        let provider = ConcurrentStubLLMProvider(delayMs: 30) { request in
+            if request.userPrompt.contains("Segment 1 of") {
+                return #"{"chapters":[{"title":"Opening Setup","summary":"Intro","cue_seq":1},{"title":"Core Concepts","summary":"Main idea","cue_seq":\#(seg1MidSeq)}]}"#
+            }
+            if request.userPrompt.contains("Segment 2 of") {
+                return #"{"chapters":[{"title":"Deep Architecture","summary":"System design","cue_seq":\#(seg2MidSeq)}]}"#
+            }
+            if request.userPrompt.contains("Segment \(chunks.count) of") {
+                return #"{"chapters":[{"title":"Final Takeaways","summary":"Summary","cue_seq":\#(segLastSeq)}]}"#
+            }
+            return #"{"chapters":[]}"#
+        }
+
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "gpt-4o-mini",
+            chapterMaxCharactersPerChunk: 400,
+            maxConcurrentRequests: 4
+        )
+
+        let chapters = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        let stats = await provider.stats()
+        #expect(stats.totalRequests == chunks.count) // Reduce skipped!
+        #expect(stats.maxInFlight >= 2) // Ran concurrently!
+        #expect(chapters.map(\.title) == ["Opening Setup", "Core Concepts", "Deep Architecture", "Final Takeaways"])
+        #expect(chapters.map(\.seq) == [1, 2, 3, 4])
+    }
+
+    @Test("Multi-chunk generateChapters runs Reduce when seam collisions or duplicate titles occur")
+    func multiChunkChaptersRunsReduceOnSeamOrDuplicates() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 12, durationMs: 250_000)
+        let chunks = TranscriptChunker.chunkForChaptering(cues: cues, maxCharactersPerChunk: 240, overlapBlockCount: 1)
+        #expect(chunks.count >= 2)
+
+        let chunk2FirstSeq = chunks[1].cues.first!.seq
+        let provider = ConcurrentStubLLMProvider(delayMs: 15) { request in
+            if request.userPrompt.contains("Segment 1 of") {
+                return #"{"chapters":[{"title":"Topic A","summary":"Start","cue_seq":1}]}"#
+            }
+            if request.userPrompt.contains("Segment 2 of") {
+                // Starts right at chunk 2's boundary -> seam collision triggers Reduce
+                return #"{"chapters":[{"title":"Topic A","summary":"Duplicate title","cue_seq":\#(chunk2FirstSeq)}]}"#
+            }
+            if request.userPrompt.contains("Merge overlapping") {
+                return #"{"chapters":[{"title":"Consolidated Start","cue_seq":1},{"title":"Consolidated Part 2","cue_seq":\#(chunk2FirstSeq)}]}"#
+            }
+            return #"{"chapters":[]}"#
+        }
+
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "gpt-4o-mini",
+            chapterMaxCharactersPerChunk: 240,
+            maxConcurrentRequests: 4
+        )
+
+        let chapters = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        let stats = await provider.stats()
+        #expect(stats.totalRequests == chunks.count + 1) // Reduce ran!
+        #expect(chapters.map(\.title) == ["Consolidated Start", "Consolidated Part 2"])
+    }
+
+    @Test("generateChapterSummaries runs concurrently across chapters and persists all summaries")
+    func concurrentChapterSummaries() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 6, durationMs: 120_000)
+
+        let ch1 = Chapter(videoId: video.id, source: .ai, seq: 1, title: "Part One", startMs: 0, endMs: 36_000)
+        let ch2 = Chapter(videoId: video.id, source: .ai, seq: 2, title: "Part Two", startMs: 36_000, endMs: 72_000)
+        let ch3 = Chapter(videoId: video.id, source: .ai, seq: 3, title: "Part Three", startMs: 72_000, endMs: 120_000)
+        try await analysisRepo.replaceChapters(videoId: video.id, source: .ai, chapters: [ch1, ch2, ch3])
+
+        let provider = ConcurrentStubLLMProvider(delayMs: 30) { request in
+            if request.userPrompt.contains("Part One") { return #"{"summary_markdown":"Summary 1"}"# }
+            if request.userPrompt.contains("Part Two") { return #"{"summary_markdown":"Summary 2"}"# }
+            return #"{"summary_markdown":"Summary 3"}"#
+        }
+
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "gpt-4o-mini",
+            maxConcurrentRequests: 3
+        )
+
+        let updated = try await pipeline.generateChapterSummaries(video: video, chapters: [ch1, ch2, ch3], cues: cues, language: "en")
+        let stats = await provider.stats()
+        #expect(stats.totalRequests == 3)
+        #expect(stats.maxInFlight >= 2)
+        #expect(updated.map(\.summary) == ["Summary 1", "Summary 2", "Summary 3"])
+    }
+}
+
+private actor ConcurrentStubLLMProvider: LLMProvider {
+    let id = "concurrent-stub"
+    let displayName = "Concurrent Stub"
+
+    private let delayMs: UInt64
+    private let responder: @Sendable (LLMRequest) -> String
+    private var inFlight = 0
+    private var maxInFlight = 0
+    private var totalRequests = 0
+
+    init(delayMs: UInt64, responder: @escaping @Sendable (LLMRequest) -> String) {
+        self.delayMs = delayMs
+        self.responder = responder
+    }
+
+    func complete(_ request: LLMRequest) async throws -> String {
+        totalRequests += 1
+        inFlight += 1
+        maxInFlight = max(maxInFlight, inFlight)
+        defer { inFlight -= 1 }
+        try await Task.sleep(for: .milliseconds(Int(delayMs)))
+        return responder(request)
+    }
+
+    nonisolated func streamComplete(_ request: LLMRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func stats() -> (totalRequests: Int, maxInFlight: Int) {
+        (totalRequests, maxInFlight)
+    }
 }

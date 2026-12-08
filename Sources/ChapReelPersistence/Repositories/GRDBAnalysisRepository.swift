@@ -32,51 +32,70 @@ public final class GRDBAnalysisRepository: AnalysisRepository, Sendable {
     }
 
     public func replaceChapters(videoId: UUID, source: ChapterSource, chapters: [Chapter]) async throws {
-        let records = chapters.enumerated().map { index, chapter -> ChapterRecord in
-            var normalized = chapter
-            normalized.videoId = videoId
-            normalized.source = source
-            if normalized.seq <= 0 {
-                normalized.seq = index + 1
-            }
-            return ChapterRecord(from: normalized)
-        }
+        let seqs = PersistenceHelpers.normalizedSeqs(chapters)
+        let videoIdStr = videoId.uuidString
 
         try await database.dbWriter.write { db in
             try db.execute(
                 sql: "DELETE FROM chapters WHERE video_id = ? AND source = ?",
-                arguments: [videoId.uuidString, source.rawValue]
+                arguments: [videoIdStr, source.rawValue]
             )
-            for record in records {
-                try record.insert(db)
+
+            let stmt = try db.cachedStatement(sql: """
+                INSERT INTO chapters (id, video_id, source, seq, title, summary, start_ms, end_ms, is_edited)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    source = excluded.source,
+                    seq = excluded.seq,
+                    title = excluded.title,
+                    summary = excluded.summary,
+                    start_ms = excluded.start_ms,
+                    end_ms = excluded.end_ms,
+                    is_edited = excluded.is_edited
+                """)
+            for (index, chapter) in chapters.enumerated() {
+                try stmt.execute(arguments: [
+                    chapter.id.uuidString,
+                    videoIdStr,
+                    source.rawValue,
+                    seqs[index],
+                    chapter.title,
+                    chapter.summary,
+                    chapter.startMs,
+                    max(chapter.startMs, chapter.endMs),
+                    chapter.isEdited
+                ])
             }
         }
     }
 
     public func fetchChapters(videoId: UUID) async throws -> [Chapter] {
         try await database.dbWriter.read { db in
-            let records = try ChapterRecord
+            try Chapter
                 .filter(Column("video_id") == videoId.uuidString)
                 .order(Column("start_ms").asc, Column("seq").asc)
                 .fetchAll(db)
-            return try records.map { try $0.toDomain() }
         }
     }
 
     public func upsertChapter(_ chapter: Chapter) async throws {
-        let record = ChapterRecord(from: chapter)
+        var sanitized = chapter
+        if sanitized.seq <= 0 { sanitized.seq = 1 }
+        sanitized.endMs = max(sanitized.startMs, sanitized.endMs)
+        let chapterToSave = sanitized
         try await database.dbWriter.write { db in
-            if try ChapterRecord.exists(db, key: record.id) {
-                try record.update(db)
+            if try Chapter.exists(db, key: chapterToSave.id.uuidString) {
+                try chapterToSave.update(db)
             } else {
-                try record.insert(db)
+                try chapterToSave.insert(db)
             }
         }
     }
 
     public func deleteChapter(id: UUID) async throws {
         try await database.dbWriter.write { db in
-            _ = try ChapterRecord.deleteOne(db, key: id.uuidString)
+            _ = try Chapter.deleteOne(db, key: id.uuidString)
         }
     }
 }

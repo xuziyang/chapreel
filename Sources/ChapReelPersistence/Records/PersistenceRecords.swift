@@ -2,400 +2,113 @@ import ChapReelCore
 import Foundation
 import GRDB
 
-struct VideoRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
-    static let databaseTableName = "videos"
+public protocol ChapReelSnakeCaseRecord: Codable, FetchableRecord, PersistableRecord, Sendable {}
 
-    var id: String
-    var contentHash: String
-    var filePath: String
-    var bookmarkData: Data?
-    var title: String
-    var durationMs: Int64
-    var width: Int?
-    var height: Int?
-    var fileSize: Int64
-    var thumbnailPath: String?
-    var lastPositionMs: Int64
-    var playbackRate: Double
-    var isFavorite: Bool
-    var lastPlayedAt: Date?
-    var createdAt: Date
-    var updatedAt: Date
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case contentHash = "content_hash"
-        case filePath = "file_path"
-        case bookmarkData = "bookmark_data"
-        case title
-        case durationMs = "duration_ms"
-        case width
-        case height
-        case fileSize = "file_size"
-        case thumbnailPath = "thumbnail_path"
-        case lastPositionMs = "last_position_ms"
-        case playbackRate = "playback_rate"
-        case isFavorite = "is_favorite"
-        case lastPlayedAt = "last_played_at"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
-    }
-
-    init(from domain: VideoItem) {
-        self.id = domain.id.uuidString
-        self.contentHash = domain.contentHash
-        self.filePath = domain.filePath
-        self.bookmarkData = domain.bookmarkData
-        self.title = domain.title
-        self.durationMs = domain.durationMs
-        self.width = domain.width
-        self.height = domain.height
-        self.fileSize = domain.fileSize
-        self.thumbnailPath = domain.thumbnailPath
-        self.lastPositionMs = domain.lastPositionMs
-        self.playbackRate = domain.playbackRate
-        self.isFavorite = domain.isFavorite
-        self.lastPlayedAt = domain.lastPlayedAt
-        self.createdAt = domain.createdAt
-        self.updatedAt = domain.updatedAt
-    }
-
-    func toDomain() throws -> VideoItem {
-        guard let uuid = UUID(uuidString: id) else {
-            throw PersistenceMappingError.invalidUUID(id)
-        }
-        return VideoItem(
-            id: uuid,
-            contentHash: contentHash,
-            filePath: filePath,
-            bookmarkData: bookmarkData,
-            title: title,
-            durationMs: durationMs,
-            width: width,
-            height: height,
-            fileSize: fileSize,
-            thumbnailPath: thumbnailPath,
-            lastPositionMs: lastPositionMs,
-            playbackRate: playbackRate,
-            isFavorite: isFavorite,
-            lastPlayedAt: lastPlayedAt,
-            createdAt: createdAt,
-            updatedAt: updatedAt
-        )
-    }
+public extension ChapReelSnakeCaseRecord {
+    static var databaseColumnEncodingStrategy: DatabaseColumnEncodingStrategy { .convertToSnakeCase }
+    static var databaseColumnDecodingStrategy: DatabaseColumnDecodingStrategy { .convertFromSnakeCase }
+    static func databaseUUIDEncodingStrategy(for column: String) -> DatabaseUUIDEncodingStrategy { .uppercaseString }
 }
 
-struct SubtitleTrackRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
-    static let databaseTableName = "subtitle_tracks"
-
-    var id: String
-    var videoId: String
-    var sourceType: String
-    var language: String
-    var label: String
-    var modelName: String?
-    var isActive: Bool
-    var createdAt: Date
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case videoId = "video_id"
-        case sourceType = "source_type"
-        case language
-        case label
-        case modelName = "model_name"
-        case isActive = "is_active"
-        case createdAt = "created_at"
-    }
-
-    init(from domain: SubtitleTrack) {
-        self.id = domain.id.uuidString
-        self.videoId = domain.videoId.uuidString
-        self.sourceType = domain.sourceType.rawValue
-        self.language = domain.language
-        self.label = domain.label
-        self.modelName = domain.modelName
-        self.isActive = domain.isActive
-        self.createdAt = domain.createdAt
-    }
-
-    func toDomain() throws -> SubtitleTrack {
-        guard let uuid = UUID(uuidString: id), let videoUUID = UUID(uuidString: videoId) else {
-            throw PersistenceMappingError.invalidUUID(id)
-        }
-        guard let source = SubtitleSourceType(rawValue: sourceType) else {
-            throw PersistenceMappingError.invalidEnumValue(sourceType)
-        }
-        return SubtitleTrack(
-            id: uuid,
-            videoId: videoUUID,
-            sourceType: source,
-            language: language,
-            label: label,
-            modelName: modelName,
-            isActive: isActive,
-            createdAt: createdAt
-        )
-    }
-}
-
-struct SubtitleCueRecord: Codable, FetchableRecord, MutablePersistableRecord, Sendable {
-    static let databaseTableName = "subtitle_cues"
-
-    var id: Int64?
-    var trackId: String
-    var seq: Int
-    var startMs: Int64
-    var endMs: Int64
-    var text: String
-    var translatedText: String?
-    var isEdited: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case trackId = "track_id"
-        case seq
-        case startMs = "start_ms"
-        case endMs = "end_ms"
-        case text
-        case translatedText = "translated_text"
-        case isEdited = "is_edited"
-    }
-
-    mutating func didInsert(_ inserted: InsertionSuccess) {
-        id = inserted.rowID
-    }
-
-    init(from domain: SubtitleCue) {
-        self.id = domain.id
-        self.trackId = domain.trackId.uuidString
-        self.seq = domain.seq
-        self.startMs = domain.startMs
-        self.endMs = domain.endMs
-        self.text = domain.text
-        self.translatedText = domain.translatedText
-        self.isEdited = domain.isEdited
-    }
-
-    func toDomain() throws -> SubtitleCue {
-        guard let trackUUID = UUID(uuidString: trackId) else {
-            throw PersistenceMappingError.invalidUUID(trackId)
-        }
-        return SubtitleCue(
-            id: id,
-            trackId: trackUUID,
-            seq: seq,
-            startMs: startMs,
-            endMs: endMs,
-            text: text,
-            translatedText: translatedText,
-            isEdited: isEdited
-        )
-    }
-}
+extension VideoItem: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "videos" }
+extension SubtitleTrack: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "subtitle_tracks" }
+extension SubtitleCue: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "subtitle_cues" }
+extension Chapter: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "chapters" }
+extension LibraryFolder: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "library_folders" }
 
 struct VideoSummaryRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "video_summaries"
+    private static let encoder = JSONEncoder(), decoder = JSONDecoder()
 
-    var id: String
-    var videoId: String
-    var trackId: String?
-    var language: String
-    var providerId: String
-    var modelName: String
-    var overviewMd: String
-    var keyPointsJson: String
-    var promptVersion: String
+    var id, videoId: String; var trackId: String?
+    var language, providerId, modelName, overviewMd, keyPointsJson, promptVersion: String
     var createdAt: Date
 
     enum CodingKeys: String, CodingKey {
-        case id
-        case videoId = "video_id"
-        case trackId = "track_id"
-        case language
-        case providerId = "provider_id"
-        case modelName = "model_name"
-        case overviewMd = "overview_md"
-        case keyPointsJson = "key_points_json"
-        case promptVersion = "prompt_version"
-        case createdAt = "created_at"
+        case id, language
+        case videoId = "video_id", trackId = "track_id", providerId = "provider_id"
+        case modelName = "model_name", overviewMd = "overview_md", keyPointsJson = "key_points_json"
+        case promptVersion = "prompt_version", createdAt = "created_at"
     }
 
     init(from domain: VideoSummary) throws {
-        self.id = domain.id.uuidString
-        self.videoId = domain.videoId.uuidString
-        self.trackId = domain.trackId?.uuidString
-        self.language = domain.language
-        self.providerId = domain.providerId
-        self.modelName = domain.modelName
-        self.overviewMd = domain.overviewMarkdown
-        let jsonData = try JSONEncoder().encode(domain.keyPoints)
-        self.keyPointsJson = String(decoding: jsonData, as: UTF8.self)
-        self.promptVersion = domain.promptVersion
-        self.createdAt = domain.createdAt
+        id = domain.id.uuidString; videoId = domain.videoId.uuidString; trackId = domain.trackId?.uuidString
+        language = domain.language; providerId = domain.providerId; modelName = domain.modelName
+        overviewMd = domain.overviewMarkdown; promptVersion = domain.promptVersion; createdAt = domain.createdAt
+        keyPointsJson = String(decoding: try Self.encoder.encode(domain.keyPoints), as: UTF8.self)
     }
 
     func toDomain() throws -> VideoSummary {
-        guard let uuid = UUID(uuidString: id), let videoUUID = UUID(uuidString: videoId) else {
-            throw PersistenceMappingError.invalidUUID(id)
-        }
-        let trackUUID: UUID?
-        if let trackId {
-            guard let parsed = UUID(uuidString: trackId) else {
-                throw PersistenceMappingError.invalidUUID(trackId)
-            }
-            trackUUID = parsed
-        } else {
-            trackUUID = nil
-        }
-
-        let keyPoints = try JSONDecoder().decode(
-            [SummaryKeyPoint].self,
-            from: Data(keyPointsJson.utf8)
-        )
-        return VideoSummary(
-            id: uuid,
-            videoId: videoUUID,
-            trackId: trackUUID,
-            language: language,
-            providerId: providerId,
-            modelName: modelName,
+        VideoSummary(
+            id: try PersistenceHelpers.parseUUID(id),
+            videoId: try PersistenceHelpers.parseUUID(videoId),
+            trackId: try trackId.map { try PersistenceHelpers.parseUUID($0) },
+            language: language, providerId: providerId, modelName: modelName,
             overviewMarkdown: overviewMd,
-            keyPoints: keyPoints,
-            promptVersion: promptVersion,
-            createdAt: createdAt
-        )
-    }
-}
-
-struct ChapterRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
-    static let databaseTableName = "chapters"
-
-    var id: String
-    var videoId: String
-    var source: String
-    var seq: Int
-    var title: String
-    var summary: String?
-    var startMs: Int64
-    var endMs: Int64
-    var isEdited: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case videoId = "video_id"
-        case source
-        case seq
-        case title
-        case summary
-        case startMs = "start_ms"
-        case endMs = "end_ms"
-        case isEdited = "is_edited"
-    }
-
-    init(from domain: Chapter) {
-        self.id = domain.id.uuidString
-        self.videoId = domain.videoId.uuidString
-        self.source = domain.source.rawValue
-        self.seq = domain.seq
-        self.title = domain.title
-        self.summary = domain.summary
-        self.startMs = domain.startMs
-        self.endMs = domain.endMs
-        self.isEdited = domain.isEdited
-    }
-
-    func toDomain() throws -> Chapter {
-        guard let uuid = UUID(uuidString: id), let videoUUID = UUID(uuidString: videoId) else {
-            throw PersistenceMappingError.invalidUUID(id)
-        }
-        guard let parsedSource = ChapterSource(rawValue: source) else {
-            throw PersistenceMappingError.invalidEnumValue(source)
-        }
-        return Chapter(
-            id: uuid,
-            videoId: videoUUID,
-            source: parsedSource,
-            seq: seq,
-            title: title,
-            summary: summary,
-            startMs: startMs,
-            endMs: endMs,
-            isEdited: isEdited
+            keyPoints: try Self.decoder.decode([SummaryKeyPoint].self, from: Data(keyPointsJson.utf8)),
+            promptVersion: promptVersion, createdAt: createdAt
         )
     }
 }
 
 struct AIJobRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "ai_jobs"
-
-    var id: String
-    var videoId: String
-    var jobType: String
-    var status: String
-    var stageLabel: String?
-    var progress: Double
-    var errorMessage: String?
-    var retryCount: Int
-    var payloadJson: String?
-    var createdAt: Date
-    var updatedAt: Date
+    var id, videoId, jobType, status: String; var stageLabel: String?; var progress: Double
+    var errorMessage: String?; var retryCount: Int; var payloadJson: String?; var createdAt, updatedAt: Date
 
     enum CodingKeys: String, CodingKey {
-        case id
-        case videoId = "video_id"
-        case jobType = "job_type"
-        case status
-        case stageLabel = "stage_label"
-        case progress
-        case errorMessage = "error_message"
-        case retryCount = "retry_count"
-        case payloadJson = "payload_json"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
+        case id, status, progress
+        case videoId = "video_id", jobType = "job_type", stageLabel = "stage_label"
+        case errorMessage = "error_message", retryCount = "retry_count", payloadJson = "payload_json"
+        case createdAt = "created_at", updatedAt = "updated_at"
     }
 
     init(from domain: AIJob) {
-        self.id = domain.id.uuidString
-        self.videoId = domain.videoId.uuidString
-        self.jobType = domain.jobType.rawValue
-        self.status = domain.status.rawValue
-        self.stageLabel = domain.stageLabel
-        self.progress = domain.progress
-        self.errorMessage = domain.errorMessage
-        self.retryCount = domain.retryCount
-        self.payloadJson = domain.payloadJSON
-        self.createdAt = domain.createdAt
-        self.updatedAt = domain.updatedAt
+        id = domain.id.uuidString; videoId = domain.videoId.uuidString
+        jobType = domain.jobType.rawValue; status = domain.status.rawValue
+        stageLabel = domain.stageLabel; progress = PersistenceHelpers.clampProgress(domain.progress)
+        errorMessage = domain.errorMessage; retryCount = domain.retryCount; payloadJson = domain.payloadJSON
+        createdAt = domain.createdAt; updatedAt = domain.updatedAt
     }
 
     func toDomain() throws -> AIJob {
-        guard let uuid = UUID(uuidString: id), let videoUUID = UUID(uuidString: videoId) else {
-            throw PersistenceMappingError.invalidUUID(id)
-        }
-        guard let parsedType = AIJobType(rawValue: jobType) else {
-            throw PersistenceMappingError.invalidEnumValue(jobType)
-        }
-        guard let parsedStatus = AIJobStatus(rawValue: status) else {
-            throw PersistenceMappingError.invalidEnumValue(status)
-        }
+        guard let parsedType = AIJobType(rawValue: jobType) else { throw PersistenceMappingError.invalidEnumValue(jobType) }
+        guard let parsedStatus = AIJobStatus(rawValue: status) else { throw PersistenceMappingError.invalidEnumValue(status) }
         return AIJob(
-            id: uuid,
-            videoId: videoUUID,
-            jobType: parsedType,
-            status: parsedStatus,
-            stageLabel: stageLabel,
-            progress: progress,
-            errorMessage: errorMessage,
-            retryCount: retryCount,
-            payloadJSON: payloadJson,
-            createdAt: createdAt,
-            updatedAt: updatedAt
+            id: try PersistenceHelpers.parseUUID(id), videoId: try PersistenceHelpers.parseUUID(videoId),
+            jobType: parsedType, status: parsedStatus, stageLabel: stageLabel, progress: progress,
+            errorMessage: errorMessage, retryCount: retryCount, payloadJSON: payloadJson,
+            createdAt: createdAt, updatedAt: updatedAt
         )
     }
 }
 
-enum PersistenceMappingError: Error, Sendable {
-    case invalidUUID(String)
-    case invalidEnumValue(String)
+enum PersistenceMappingError: Error, Sendable { case invalidUUID(String), invalidEnumValue(String) }
+
+enum PersistenceHelpers {
+    @inline(__always) static func parseUUID(_ raw: String) throws -> UUID {
+        guard let parsed = UUID(uuidString: raw) else { throw PersistenceMappingError.invalidUUID(raw) }
+        return parsed
+    }
+
+    @inline(__always) static func clampProgress(_ value: Double) -> Double { value.isFinite ? min(1.0, max(0.0, value)) : 0.0 }
+    @inline(__always) static func sanitizePlaybackRate(_ rate: Double) -> Double { (rate.isFinite && rate > 0) ? rate : 1.0 }
+
+    /// Ensures positive, unique, and timeline-consistent sequence numbers without allocating on sorted 1...N.
+    static func normalizedSeqs<T: TimelineOrdered>(_ items: [T]) -> [Int] {
+        let count = items.count
+        guard count > 0 else { return [] }
+        if (0..<count).allSatisfy({ items[$0].seq == $0 + 1 && ($0 == 0 || items[$0 - 1].startMs <= items[$0].startMs) }) {
+            return Array(1...count)
+        }
+        let ordered = items.enumerated().sorted { $0.element.startMs != $1.element.startMs ? $0.element.startMs < $1.element.startMs : $0.offset < $1.offset }
+        var seen = Set<Int>(); seen.reserveCapacity(count)
+        if items.allSatisfy({ $0.seq > 0 && seen.insert($0.seq).inserted }) &&
+            (1..<ordered.count).allSatisfy({ ordered[$0 - 1].element.seq <= ordered[$0].element.seq }) {
+            return items.map(\.seq)
+        }
+        var result = [Int](repeating: 0, count: count)
+        for (rank, entry) in ordered.enumerated() { result[entry.offset] = rank + 1 }
+        return result
+    }
 }
