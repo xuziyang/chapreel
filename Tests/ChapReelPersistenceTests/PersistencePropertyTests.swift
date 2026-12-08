@@ -59,16 +59,19 @@ struct PersistencePropertyTests {
             var expectedFailed: AIJob?
             let base = Date(timeIntervalSince1970: 1_000)
             if rng.bool() {
-                let failed = AIJob(videoId: vid, jobType: .summarize, status: .failed, errorMessage: "err", createdAt: base.addingTimeInterval(10), updatedAt: base.addingTimeInterval(10))
+                let failed = AIJob(videoId: vid, jobType: .asr, status: .failed, errorMessage: "err", createdAt: base.addingTimeInterval(10), updatedAt: base.addingTimeInterval(10))
                 try await jRepo.create(failed)
                 if rng.bool() {
-                    let newerOK = AIJob(videoId: vid, jobType: .summarize, status: .completed, progress: 1, createdAt: base.addingTimeInterval(20), updatedAt: base.addingTimeInterval(20))
+                    let newerOK = AIJob(videoId: vid, jobType: .asr, status: .completed, progress: 1, createdAt: base.addingTimeInterval(20), updatedAt: base.addingTimeInterval(20))
                     try await jRepo.create(newerOK)
                     expectedFailed = nil
                 } else {
                     expectedFailed = failed
                 }
             }
+            // Non-ASR failed jobs must be ignored by library badge queries.
+            let ignoredFailedLLM = AIJob(videoId: vid, jobType: .summarize, status: .failed, errorMessage: "llm err", createdAt: base.addingTimeInterval(30), updatedAt: base.addingTimeInterval(30))
+            try await jRepo.create(ignoredFailedLLM)
 
             let allChaps = try await aRepo.fetchChapters(videoId: vid)
             expected[vid] = LibraryVideoBadgeSnapshot(hasSubtitles: hasSub, chapters: allChaps, hasSummary: hasSummary, latestFailedJob: expectedFailed)

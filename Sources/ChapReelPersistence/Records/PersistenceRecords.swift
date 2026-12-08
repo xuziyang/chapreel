@@ -15,6 +15,7 @@ extension SubtitleTrack: TableRecord, FetchableRecord, PersistableRecord, ChapRe
 extension SubtitleCue: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "subtitle_cues" }
 extension Chapter: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "chapters" }
 extension LibraryFolder: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "library_folders" }
+extension ReferenceMaterial: TableRecord, FetchableRecord, PersistableRecord, ChapReelSnakeCaseRecord { public static let databaseTableName = "video_references" }
 
 struct VideoSummaryRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "video_summaries"

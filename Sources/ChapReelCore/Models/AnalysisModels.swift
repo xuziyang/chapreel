@@ -73,3 +73,41 @@ public struct VideoQAExchange: Identifiable, Hashable, Sendable {
         self.id = id; self.question = question; self.answerMarkdown = answerMarkdown; self.citations = citations; self.createdAt = createdAt
     }
 }
+
+/// Origin kind of an attached video reference material.
+public enum ReferenceMaterialKind: String, Codable, Sendable, CaseIterable {
+    case pdf = "pdf", markdown = "markdown", text = "text", webpage = "webpage"
+}
+
+/// Extracted text from a PDF, Markdown/text file, or web URL attached to a video.
+public struct ReferenceMaterial: Identifiable, Hashable, Codable, Sendable {
+    public let id: UUID
+    public var videoId: UUID
+    public var kind: ReferenceMaterialKind
+    public var title: String
+    public var sourceLocation: String
+    public var extractedText: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(), videoId: UUID, kind: ReferenceMaterialKind, title: String,
+        sourceLocation: String, extractedText: String,
+        createdAt: Date = Date(), updatedAt: Date = Date()
+    ) {
+        self.id = id; self.videoId = videoId; self.kind = kind; self.title = title
+        self.sourceLocation = sourceLocation; self.extractedText = extractedText
+        self.createdAt = createdAt; self.updatedAt = updatedAt
+    }
+}
+
+/// Result returned by LLM-assisted subtitle calibration.
+public struct SubtitleCalibrationResult: Equatable, Sendable {
+    public var updatedCues: [SubtitleCue]
+    public var correctedCount: Int
+
+    public init(updatedCues: [SubtitleCue], correctedCount: Int) {
+        self.updatedCues = updatedCues
+        self.correctedCount = correctedCount
+    }
+}

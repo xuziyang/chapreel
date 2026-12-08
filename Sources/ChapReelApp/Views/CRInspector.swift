@@ -10,9 +10,11 @@ struct CRInspector: View {
         VStack(spacing: 0) {
             CRSegmentedControl(options: tabs, selection: $appState.selectedInspectorTab, height: 28).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 8)
             Rectangle().fill(CRTheme.hairline).frame(height: 1)
+            CRReferenceMaterialsBar(appState: appState, analysisVM: appState.analysisViewModel, playerVM: appState.playerViewModel)
+            Rectangle().fill(CRTheme.hairline).frame(height: 1)
             Group {
                 switch appState.selectedInspectorTab {
-                case .subtitles: CRSubtitleTab(appState: appState, subtitleVM: appState.subtitleViewModel, playerVM: appState.playerViewModel)
+                case .subtitles: CRSubtitleTab(appState: appState, subtitleVM: appState.subtitleViewModel, analysisVM: appState.analysisViewModel, playerVM: appState.playerViewModel)
                 case .summary: CRSummaryTab(appState: appState, analysisVM: appState.analysisViewModel, subtitleVM: appState.subtitleViewModel, playerVM: appState.playerViewModel)
                 case .chapters: CRChaptersTab(appState: appState, analysisVM: appState.analysisViewModel, subtitleVM: appState.subtitleViewModel, playerVM: appState.playerViewModel)
                 case .qa: CRQATab(appState: appState, analysisVM: appState.analysisViewModel, subtitleVM: appState.subtitleViewModel, playerVM: appState.playerViewModel)
@@ -37,10 +39,20 @@ private struct CRJobProgressBanner: View {
 }
 
 private struct CRInspectorNoticeBanner: View {
-    let error: String?; let notice: String?; var onDismissNotice: (() -> Void)? = nil
+    let error: String?; let notice: String?
+    var onDismissError: (() -> Void)? = nil
+    var onDismissNotice: (() -> Void)? = nil
     var body: some View {
-        if let error { Text(error).font(CRFont.bodySmall).foregroundStyle(CRTheme.red).frame(maxWidth: .infinity, alignment: .leading) }
-        else if let notice {
+        if let error {
+            HStack(alignment: .top, spacing: 6) {
+                Text(error).font(CRFont.bodySmall).foregroundStyle(CRTheme.red).frame(maxWidth: .infinity, alignment: .leading)
+                if let onDismissError {
+                    Button(action: onDismissError) {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(CRTheme.textTertiary)
+                    }.buttonStyle(.plain).help("关闭错误提示").accessibilityLabel("关闭错误提示")
+                }
+            }
+        } else if let notice {
             HStack(alignment: .top, spacing: 6) {
                 Text(notice).font(CRFont.bodySmall).foregroundStyle(CRTheme.green).frame(maxWidth: .infinity, alignment: .leading)
                 if let onDismissNotice {
@@ -53,8 +65,167 @@ private struct CRInspectorNoticeBanner: View {
     }
 }
 
+private struct CRReferenceMaterialsBar: View {
+    @Bindable var appState: AppState
+    @Bindable var analysisVM: AnalysisViewModel
+    @Bindable var playerVM: PlayerViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(CRMotion.layout) { analysisVM.isReferencesExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "books.vertical")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(CRTheme.textSecondary)
+                        Text("参考资料")
+                            .font(CRFont.bodySmallMedium)
+                            .foregroundStyle(CRTheme.textPrimary)
+                        CRChip(
+                            text: analysisVM.references.isEmpty ? "未添加" : "\(analysisVM.references.count) 份",
+                            tint: analysisVM.references.isEmpty ? CRTheme.textTertiary : CRTheme.accentText
+                        )
+                        Spacer(minLength: 4)
+                        Image(systemName: analysisVM.isReferencesExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(CRTheme.textTertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(analysisVM.isReferencesExpanded ? "收起参考资料" : "展开参考资料（PDF / Markdown / 网页 URL）")
+
+                Button {
+                    guard let video = playerVM.currentVideo else { return }
+                    if !analysisVM.isReferencesExpanded { analysisVM.isReferencesExpanded = true }
+                    appState.presentReferenceFilePanel(for: video)
+                } label: {
+                    Label("导入参考资料", systemImage: "plus")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(CRIconButtonStyle(size: 24))
+                .disabled(playerVM.currentVideo == nil || analysisVM.isAddingReference)
+                .help("导入 PDF / Markdown / 文本资料")
+            }
+            .frame(minHeight: 24)
+
+            if analysisVM.isReferencesExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Button {
+                            guard let video = playerVM.currentVideo else { return }
+                            appState.presentReferenceFilePanel(for: video)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.badge.plus").font(.system(size: 11))
+                                Text("PDF / MD")
+                            }
+                        }
+                        .buttonStyle(CRSecondaryButtonStyle(height: 26, horizontalPadding: 8))
+                        .disabled(playerVM.currentVideo == nil || analysisVM.isAddingReference)
+
+                        TextField("输入网页 URL…", text: $analysisVM.referenceURLDraft)
+                            .textFieldStyle(.plain)
+                            .font(CRFont.bodySmall)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .crSurface(fill: CRTheme.card, radius: CRTheme.radiusControl)
+                            .onSubmit { addURL() }
+
+                        if analysisVM.isAddingReference {
+                            ProgressView().controlSize(.small).scaleEffect(0.75).frame(width: 28, height: 26)
+                        } else {
+                            Button("添加") { addURL() }
+                                .buttonStyle(CRPrimaryButtonStyle(height: 26, horizontalPadding: 8))
+                                .disabled(playerVM.currentVideo == nil || analysisVM.referenceURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+
+                    CRInspectorNoticeBanner(
+                        error: analysisVM.error(for: .references),
+                        notice: analysisVM.notice(for: .references),
+                        onDismissError: { analysisVM.dismissError(in: .references) },
+                        onDismissNotice: { analysisVM.dismissNotice(in: .references) }
+                    )
+
+                    if analysisVM.references.isEmpty {
+                        Text("支持 PDF、Markdown (.md/.txt) 或网页 URL；生成总结、划分章节、AI 问答与字幕校准时将自动参考。")
+                            .font(CRFont.meta)
+                            .foregroundStyle(CRTheme.textSecondary)
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 4) {
+                                ForEach(analysisVM.references) { item in
+                                    HStack(spacing: 6) {
+                                        CRChip(text: kindLabel(item.kind), tint: kindTint(item.kind))
+                                        Text(item.title)
+                                            .font(CRFont.bodySmall)
+                                            .foregroundStyle(CRTheme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Text(formatCharCount(item.extractedText.count))
+                                            .font(CRFont.monoSmall)
+                                            .foregroundStyle(CRTheme.textTertiary)
+                                        Button {
+                                            Task { await analysisVM.deleteReference(item) }
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(CRTheme.textTertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("移除资料")
+                                        .accessibilityLabel("移除资料：\(item.title)")
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .crSurface(fill: CRTheme.card, radius: CRTheme.radiusControl)
+                                    .help(item.sourceLocation)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 150)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+
+    private func addURL() {
+        guard let video = playerVM.currentVideo, !analysisVM.isAddingReference else { return }
+        Task { await analysisVM.addReferenceURL(for: video) }
+    }
+
+    private func kindLabel(_ kind: ReferenceMaterialKind) -> String {
+        switch kind {
+        case .pdf: return "PDF"
+        case .markdown: return "MD"
+        case .text: return "文本"
+        case .webpage: return "网页"
+        }
+    }
+
+    private func kindTint(_ kind: ReferenceMaterialKind) -> Color {
+        switch kind {
+        case .pdf: return CRTheme.red
+        case .markdown: return CRTheme.accentText
+        case .text: return CRTheme.textSecondary
+        case .webpage: return CRTheme.green
+        }
+    }
+
+    private func formatCharCount(_ count: Int) -> String {
+        count >= 1000 ? String(format: "%.1fk 字", Double(count) / 1000.0) : "\(count) 字"
+    }
+}
+
 private struct CRSubtitleTab: View {
-    @Bindable var appState: AppState; @Bindable var subtitleVM: SubtitleViewModel; @Bindable var playerVM: PlayerViewModel
+    @Bindable var appState: AppState; @Bindable var subtitleVM: SubtitleViewModel; @Bindable var analysisVM: AnalysisViewModel; @Bindable var playerVM: PlayerViewModel
     private static let languages: [(code: String, label: String)] = [("auto", "自动"), ("zh", "中文"), ("en", "English"), ("ja", "日本語"), ("ko", "한국어")]
 
     var body: some View {
@@ -95,7 +266,60 @@ private struct CRSubtitleTab: View {
             if subtitleVM.tracks.count > 1 {
                 trackPicker
             }
-            CRInspectorNoticeBanner(error: subtitleVM.lastError, notice: subtitleVM.lastNotice) { subtitleVM.dismissNotice() }
+            if !subtitleVM.cues.isEmpty {
+                HStack(spacing: 6) {
+                    CRModelChip(analysisVM: analysisVM) { appState.openLLMSettings() }
+                    Spacer(minLength: 4)
+                    if analysisVM.calibrationState.isRunning {
+                        Button("取消") { analysisVM.cancel(.calibrateSubtitles) }
+                            .buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
+                    } else {
+                        Button {
+                            guard let video = playerVM.currentVideo else { return }
+                            Task {
+                                await analysisVM.requestSubtitleCalibration(
+                                    for: video,
+                                    cues: subtitleVM.cues,
+                                    language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "wand.and.stars").font(.system(size: 11))
+                                Text("校准字幕")
+                            }
+                        }
+                        .buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
+                        .disabled(playerVM.currentVideo == nil || subtitleVM.isTranscribing)
+                        .help("使用大模型结合参考资料修正字幕中的错别字与专有名词")
+                    }
+                }
+                if analysisVM.calibrationState.isRunning {
+                    CRJobProgressBanner(
+                        stageLabel: analysisVM.calibrationState.stageLabel,
+                        fallbackLabel: "正在校准字幕...",
+                        progress: analysisVM.calibrationState.progress
+                    ) {
+                        analysisVM.cancel(.calibrateSubtitles)
+                    }
+                }
+            }
+            let subError = subtitleVM.lastError
+            let calError = analysisVM.error(for: .calibration)
+            let subNotice = subtitleVM.lastNotice
+            let calNotice = analysisVM.notice(for: .calibration)
+            CRInspectorNoticeBanner(
+                error: subError ?? calError,
+                notice: subNotice ?? calNotice,
+                onDismissError: {
+                    if subError != nil { subtitleVM.dismissError() }
+                    else { analysisVM.dismissError(in: .calibration) }
+                },
+                onDismissNotice: {
+                    if subNotice != nil { subtitleVM.dismissNotice() }
+                    else { analysisVM.dismissNotice(in: .calibration) }
+                }
+            )
             if subtitleVM.cues.isEmpty {
                 VStack(spacing: 10) {
                     Spacer(minLength: 8)
@@ -230,19 +454,24 @@ private struct CRSummaryTab: View {
                     Button { analysisVM.copySummaryMarkdown(video: playerVM.currentVideo) } label: { Label("复制 Markdown 总结", systemImage: "doc.on.doc").labelStyle(.iconOnly) }.buttonStyle(CRIconButtonStyle(size: CRTheme.controlHeight)).help("复制 Markdown 总结")
                     Button { analysisVM.exportMarkdown(video: playerVM.currentVideo) } label: { Label("导出 Markdown 总结", systemImage: "square.and.arrow.up").labelStyle(.iconOnly) }.buttonStyle(CRIconButtonStyle(size: CRTheme.controlHeight)).help("导出笔记为 Markdown")
                 }
-                if analysisVM.summaryJob.isRunning {
-                    Button("取消") { Task { await analysisVM.cancelJob(type: .summarize) } }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
+                if analysisVM.summaryState.isRunning {
+                    Button("取消") { analysisVM.cancel(.summary) }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
                 } else {
                     Button(analysisVM.summary == nil ? "生成总结" : "重新生成") {
                         guard let video = playerVM.currentVideo else { return }
-                        Task { await analysisVM.requestSummaryGeneration(for: video, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage); await appState.refreshLibraryBadge(for: video.id) }
+                        Task { await analysisVM.requestSummaryGeneration(for: video, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage) }
                     }.buttonStyle(CRPrimaryButtonStyle(height: CRTheme.controlHeight)).disabled(playerVM.currentVideo == nil || subtitleVM.cues.isEmpty)
                 }
             }
-            if analysisVM.summaryJob.isRunning {
-                CRJobProgressBanner(stageLabel: analysisVM.summaryJob.stageLabel, fallbackLabel: "正在分析字幕生成总结...", progress: analysisVM.summaryJob.progress) { Task { await analysisVM.cancelJob(type: .summarize) } }
+            if analysisVM.summaryState.isRunning {
+                CRJobProgressBanner(stageLabel: analysisVM.summaryState.stageLabel, fallbackLabel: "正在分析字幕生成总结...", progress: analysisVM.summaryState.progress) { analysisVM.cancel(.summary) }
             }
-            CRInspectorNoticeBanner(error: analysisVM.lastError, notice: analysisVM.lastNotice)
+            CRInspectorNoticeBanner(
+                error: analysisVM.error(for: .summary),
+                notice: analysisVM.notice(for: .summary),
+                onDismissError: { analysisVM.dismissError(in: .summary) },
+                onDismissNotice: { analysisVM.dismissNotice(in: .summary) }
+            )
             if let summary = analysisVM.summary {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -284,37 +513,36 @@ private struct CRChaptersTab: View {
     var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 6) {
-                Button { analysisVM.beginAddChapter(atMs: playerVM.displayedPositionMs) } label: { Label("添加手动章节", systemImage: "plus").labelStyle(.iconOnly) }
-                    .buttonStyle(CRIconButtonStyle(size: CRTheme.controlHeight)).disabled(playerVM.currentVideo == nil).help("在当前时间点添加手动章节")
                 if !analysisVM.chapters.isEmpty {
-                    Button(analysisVM.chapterSummaryJob.isRunning ? "分章中…" : "分章总结") {
+                    Button(analysisVM.chapterSummaryState.isRunning ? "分章中…" : "分章总结") {
                         guard let video = playerVM.currentVideo else { return }
-                        Task { await analysisVM.requestChapterSummary(for: video, chapterId: nil, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage); await appState.refreshLibraryBadge(for: video.id) }
-                    }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight)).disabled(subtitleVM.cues.isEmpty || analysisVM.chapterSummaryJob.isRunning)
+                        Task { await analysisVM.requestChapterSummary(for: video, chapterId: nil, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage) }
+                    }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight)).disabled(subtitleVM.cues.isEmpty || analysisVM.chapterSummaryState.isRunning)
                 }
                 Spacer(minLength: 4)
-                if analysisVM.chaptersJob.isRunning {
-                    Button("取消") { Task { await analysisVM.cancelJob(type: .chapters) } }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
+                if analysisVM.chaptersState.isRunning {
+                    Button("取消") { analysisVM.cancel(.chapters) }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
                 } else {
                     Button(analysisVM.chapters.isEmpty ? "智能章节划分" : "重新划分") {
                         guard let video = playerVM.currentVideo else { return }
-                        Task { await analysisVM.requestChapterGeneration(for: video, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage); await appState.refreshLibraryBadge(for: video.id) }
+                        Task { await analysisVM.requestChapterGeneration(for: video, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage) }
                     }.buttonStyle(CRPrimaryButtonStyle(height: CRTheme.controlHeight)).disabled(playerVM.currentVideo == nil || subtitleVM.cues.isEmpty)
                 }
             }
-            if analysisVM.chaptersJob.isRunning || analysisVM.chapterSummaryJob.isRunning {
-                let job = analysisVM.chaptersJob.isRunning ? analysisVM.chaptersJob : analysisVM.chapterSummaryJob
-                let type: AIJobType = analysisVM.chaptersJob.isRunning ? .chapters : .chapterSummary
-                CRJobProgressBanner(stageLabel: job.stageLabel, fallbackLabel: "正在生成章节...", progress: job.progress) { Task { await analysisVM.cancelJob(type: type) } }
+            if analysisVM.chaptersState.isRunning || analysisVM.chapterSummaryState.isRunning {
+                let state = analysisVM.chaptersState.isRunning ? analysisVM.chaptersState : analysisVM.chapterSummaryState
+                let op: AnalysisOperation = analysisVM.chaptersState.isRunning ? .chapters : .chapterSummary
+                CRJobProgressBanner(stageLabel: state.stageLabel, fallbackLabel: "正在生成章节...", progress: state.progress) { analysisVM.cancel(op) }
             }
-            CRInspectorNoticeBanner(error: analysisVM.lastError, notice: analysisVM.lastNotice)
-            if analysisVM.isAddingChapter {
-                CRChapterEditorForm(title: $analysisVM.newChapterTitle, startTimeText: $analysisVM.newChapterStartTimeText, summary: $analysisVM.newChapterSummary, saveLabel: "添加",
-                    onSave: { saveChapter(isNew: true) }, onCancel: { analysisVM.cancelAddChapter() })
-            }
+            CRInspectorNoticeBanner(
+                error: analysisVM.error(for: .chapters),
+                notice: analysisVM.notice(for: .chapters),
+                onDismissError: { analysisVM.dismissError(in: .chapters) },
+                onDismissNotice: { analysisVM.dismissNotice(in: .chapters) }
+            )
             if analysisVM.chapters.isEmpty {
                 CREmptyState(icon: CRMediaIcon.chapters, title: "暂无章节",
-                    detail: subtitleVM.cues.isEmpty ? "请先生成字幕，或点击左上角 + 添加手动书签。" : "点击「智能章节划分」自动生成带时间戳与摘要的视频大纲。")
+                    detail: subtitleVM.cues.isEmpty ? "请先在「字幕」标签页生成字幕，再进行智能章节划分。" : "点击「智能章节划分」自动生成带时间戳与摘要的视频大纲。")
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
@@ -324,7 +552,7 @@ private struct CRChaptersTab: View {
                                 isActive: chapter.id == analysisVM.activeChapterId, isEditing: chapter.id == analysisVM.editingChapterId,
                                 analysisVM: analysisVM,
                                 onSeek: { Task { await playerVM.seek(toMs: chapter.startMs) } },
-                                onSaveEdit: { saveChapter(isNew: false) }
+                                onSaveEdit: { saveChapter() }
                             )
                         }
                     }.padding(.vertical, 2)
@@ -333,9 +561,9 @@ private struct CRChaptersTab: View {
         }.padding(12)
     }
 
-    private func saveChapter(isNew: Bool) {
+    private func saveChapter() {
         guard let video = playerVM.currentVideo else { return }
-        Task { await analysisVM.commitChapterEditor(isNew: isNew, video: video, durationMs: playerVM.playbackState.durationMs); await appState.refreshLibraryBadge(for: video.id) }
+        Task { await analysisVM.commitChapterEditor(video: video, durationMs: playerVM.playbackState.durationMs); await appState.refreshLibraryBadge(for: video.id) }
     }
 }
 
@@ -406,7 +634,12 @@ private struct CRQATab: View {
                 CRModelChip(analysisVM: analysisVM) { appState.openLLMSettings() }; Spacer()
                 if !analysisVM.qaExchanges.isEmpty { Button("清空") { analysisVM.qaExchanges.removeAll() }.buttonStyle(CRSecondaryButtonStyle(height: 24)) }
             }
-            CRInspectorNoticeBanner(error: analysisVM.lastError, notice: nil)
+            CRInspectorNoticeBanner(
+                error: analysisVM.error(for: .qa),
+                notice: analysisVM.notice(for: .qa),
+                onDismissError: { analysisVM.dismissError(in: .qa) },
+                onDismissNotice: { analysisVM.dismissNotice(in: .qa) }
+            )
             if analysisVM.qaExchanges.isEmpty {
                 VStack(spacing: 10) {
                     Spacer(minLength: 16)
@@ -437,11 +670,23 @@ private struct CRQATab: View {
                     }
                 }
             }
+            if analysisVM.qaState.isRunning {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small).scaleEffect(0.75)
+                    Text(analysisVM.qaState.stageLabel ?? "正在根据字幕回答…")
+                        .font(CRFont.bodySmall)
+                        .foregroundStyle(CRTheme.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .crSurface(fill: CRTheme.card, radius: CRTheme.radiusControl)
+            }
             HStack(spacing: 6) {
                 TextField("针对视频内容提问…", text: $analysisVM.qaDraft).textFieldStyle(.plain).font(CRFont.bodySmall).padding(.horizontal, 10).padding(.vertical, 7)
                     .crSurface(fill: CRTheme.card, radius: CRTheme.radiusControl).onSubmit { submitQuestion() }
-                if analysisVM.qaJob.isRunning {
-                    Button { Task { await analysisVM.cancelJob(type: .qa) } } label: {
+                if analysisVM.qaState.isRunning {
+                    Button { analysisVM.cancel(.qa) } label: {
                         Label("停止回答", systemImage: "stop.fill").labelStyle(.iconOnly)
                     }.buttonStyle(CRSecondaryButtonStyle(height: 30, horizontalPadding: 10)).help("停止回答")
                 } else {

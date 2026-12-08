@@ -166,6 +166,28 @@ public final class AppDatabase: Sendable {
                 """)
         }
 
+        migrator.registerMigration("v6_transcription_only_jobs") { db in
+            try db.execute(sql: """
+                DELETE FROM ai_jobs WHERE job_type != 'asr';
+                """)
+        }
+
+        migrator.registerMigration("v7_reference_materials") { db in
+            try db.execute(sql: """
+                CREATE TABLE video_references (
+                    id              TEXT PRIMARY KEY,
+                    video_id        TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                    kind            TEXT NOT NULL,
+                    title           TEXT NOT NULL,
+                    source_location TEXT NOT NULL,
+                    extracted_text  TEXT NOT NULL,
+                    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX idx_video_references_video_created ON video_references(video_id, created_at DESC);
+                """)
+        }
+
         return migrator
     }
 }

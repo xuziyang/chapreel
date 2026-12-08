@@ -142,6 +142,16 @@
 ### 第二阶段（进行中）：精简左侧媒体库导航
 - 移除左侧栏「智能媒体库」分组（有字幕 / 有章节 / 有总结）及对应的 `LibraryFilter`、`LibraryStats` 与空状态分支，保留卡片角标与右键 AI 快捷菜单。
 
+### 第二阶段（进行中）：后台队列聚焦转录字幕任务与大模型直连
+- 原工具栏「AI 任务」与后台任务队列（`JobHUDViewModel`、`GRDBLibraryBadgeRepository` 及新增迁移 `v6_transcription_only_jobs`）收缩为纯「转录字幕任务」（`.asr`），界面文案与失败重试入口同步统一为转录字幕。
+- 总结、生成章节、分章总结与 AI 问答脱离后台 `JobQueue`（`AnalysisViewModel` 直接以异步 `Task` 调用大模型），保留远程端点隐私授权门控、进度反馈、取消支持与结果落库角标刷新。
+- 优化提示横幅生命周期：`AnalysisViewModel` 提示与错误按标签页（`.summary` / `.chapters` / `.qa`）隔离，生成/取消/保存/连接成功等提示支持 3.5–5 秒自动消失与手动关闭；同步补齐字幕、播放器与设置页的互斥清理与手动关闭按钮。
+
+### 第二阶段（进行中）：参考资料上下文、AI 字幕校准与精简章节添加
+- 移除章节检查器的手动添加章节入口，保留既有章节编辑与智能章节划分能力。
+- 新增按视频绑定的参考资料管理（`ReferenceMaterial`、`v7_reference_materials`、`GRDBReferenceMaterialRepository` 与 `ReferenceMaterialExtractor`），支持导入 PDF（`PDFKit`）、Markdown（`.md`）、纯文本（`.txt`）与网页 URL 正文提取，并在总结、智能章节划分、分章总结、AI 问答及字幕校准中按相关性与预算注入提示上下文。
+- 在字幕检查器新增直连大模型的「校准字幕」功能（`VideoAnalysisPipeline.calibrateSubtitles` + `SubtitleRepository.updateCuesText` 批量原子落库），保留原有时间戳与编辑状态标记，且完全独立于后台转录任务队列。
+
 ---
 
 ## 二、未完成事项

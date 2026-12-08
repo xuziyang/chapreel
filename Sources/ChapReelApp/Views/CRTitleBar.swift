@@ -70,7 +70,7 @@ struct CRJobStatusButton: View {
                 } else {
                     Image(systemName: "list.bullet.clipboard").font(.system(size: 12, weight: .medium))
                 }
-                Text(activeCount > 0 ? "AI 任务 \(activeCount)" : "AI 任务")
+                Text(activeCount > 0 ? "转录字幕任务 \(activeCount)" : "转录字幕任务")
                     .font(CRFont.bodySmallMedium)
                 if failedCount > 0 {
                     HStack(spacing: 4) {
@@ -80,8 +80,8 @@ struct CRJobStatusButton: View {
                 }
             }.fixedSize(horizontal: true, vertical: false).lineLimit(1).padding(.horizontal, 4)
         }
-        .help("查看后台 AI 任务")
-        .accessibilityLabel("后台 AI 任务")
+        .help("查看后台转录字幕任务")
+        .accessibilityLabel("后台转录字幕任务")
         .accessibilityValue("\(activeCount) 个进行中，\(failedCount) 个失败")
         .popover(isPresented: $appState.jobHUDViewModel.isPopoverPresented, arrowEdge: .bottom) { CRJobPanel(appState: appState, hudVM: hud) }
     }

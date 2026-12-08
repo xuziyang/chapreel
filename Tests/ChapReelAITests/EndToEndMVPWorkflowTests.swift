@@ -11,15 +11,20 @@ private actor WorkflowStubLLMProvider: LLMProvider {
 
     private var summaryJSON: String
     private var chaptersJSON: String
+    private var qaJSON: String
 
-    init(summaryJSON: String, chaptersJSON: String) {
+    init(summaryJSON: String, chaptersJSON: String, qaJSON: String) {
         self.summaryJSON = summaryJSON
         self.chaptersJSON = chaptersJSON
+        self.qaJSON = qaJSON
     }
 
     func complete(_ request: LLMRequest) async throws -> String {
         if request.systemPrompt?.contains("logical chapters") ?? false {
             return chaptersJSON
+        }
+        if request.systemPrompt?.contains("answer questions") ?? false {
+            return qaJSON
         }
         return summaryJSON
     }
@@ -33,15 +38,14 @@ private actor WorkflowStubLLMProvider: LLMProvider {
 
 @Suite("End-to-End MVP Workflow")
 struct EndToEndMVPWorkflowTests {
-    @Test("Full offline MVP workflow: persistence, timeline sync, edit, JobQueue AI summary & chapters, manual edit, export, resume")
+    @Test("Full offline MVP workflow: persistence, timeline sync, edit, direct LLM summary/chapters/Q&A, manual edit, export, resume")
     func fullOfflineMVPWorkflow() async throws {
-        // 1. Initialize in-memory SQLite repositories and JobQueue.
+        // 1. Initialize in-memory SQLite repositories.
         let database = try AppDatabase.inMemory()
         let videoRepo = GRDBVideoRepository(database: database)
         let subtitleRepo = GRDBSubtitleRepository(database: database)
         let analysisRepo = GRDBAnalysisRepository(database: database)
         let jobRepo = GRDBJobRepository(database: database)
-        let jobQueue = JobQueue(jobRepository: jobRepo)
 
         // 2. Persist a video and AI-generated subtitle cues.
         let video = VideoItem(
@@ -83,7 +87,7 @@ struct EndToEndMVPWorkflowTests {
         #expect(timeline.activeCue(atMs: 25_000)?.isEdited == true)
         #expect(timeline.filter(query: "VideoToolbox").count == 1)
 
-        // 4. Enqueue .summarize and .chapters jobs through JobQueue with offline stub LLM.
+        // 4. Run VideoAnalysisPipeline directly for summary, chapters, and Q&A without JobQueue.
         let cuesSnapshot = savedCues
         let stubProvider = WorkflowStubLLMProvider(
             summaryJSON: """
@@ -103,45 +107,43 @@ struct EndToEndMVPWorkflowTests {
                 {"title": "Local ASR & AI", "summary": "WhisperKit & LLM", "cue_seq": 3}
               ]
             }
+            """,
+            qaJSON: """
+            {
+              "answer_markdown": "WhisperKit runs on Apple Neural Engine at 00:45.",
+              "citations": [
+                {"cue_seq": 3, "quote": "WhisperKit on Apple Neural Engine"}
+              ]
+            }
             """
         )
 
-        let summaryJob = try await jobQueue.enqueue(videoId: video.id, jobType: .summarize) { reportProgress in
-            let pipeline = VideoAnalysisPipeline(
-                provider: stubProvider,
-                analysisRepository: analysisRepo,
-                modelName: "qwen2.5:14b"
-            )
-            _ = try await pipeline.generateSummary(
-                video: video,
-                cues: cuesSnapshot,
-                language: "en"
-            ) { progress, stage in
-                Task { await reportProgress(stage, progress) }
-            }
-        }
-
-        let chaptersJob = try await jobQueue.enqueue(videoId: video.id, jobType: .chapters) { reportProgress in
-            let pipeline = VideoAnalysisPipeline(
-                provider: stubProvider,
-                analysisRepository: analysisRepo,
-                modelName: "qwen2.5:14b"
-            )
-            _ = try await pipeline.generateChapters(
-                video: video,
-                cues: cuesSnapshot,
-                language: "en"
-            ) { progress, stage in
-                Task { await reportProgress(stage, progress) }
-            }
-        }
-
-        let summaryStatus = await jobQueue.waitUntilFinished(jobId: summaryJob.id)
-        let chaptersStatus = await jobQueue.waitUntilFinished(jobId: chaptersJob.id)
-        #expect(summaryStatus == .completed)
-        #expect(chaptersStatus == .completed)
-        #expect(try await jobRepo.fetch(id: summaryJob.id)?.status == .completed)
-        #expect(try await jobRepo.fetch(id: chaptersJob.id)?.status == .completed)
+        let pipeline = VideoAnalysisPipeline(
+            provider: stubProvider,
+            analysisRepository: analysisRepo,
+            modelName: "qwen2.5:14b"
+        )
+        let generatedSummary = try await pipeline.generateSummary(
+            video: video,
+            cues: cuesSnapshot,
+            language: "en"
+        )
+        let generatedChapters = try await pipeline.generateChapters(
+            video: video,
+            cues: cuesSnapshot,
+            language: "en"
+        )
+        let qaExchange = try await pipeline.answerQuestion(
+            video: video,
+            question: "Where does WhisperKit run?",
+            cues: cuesSnapshot,
+            chapters: generatedChapters,
+            language: "en"
+        )
+        #expect(!generatedSummary.overviewMarkdown.isEmpty)
+        #expect(generatedChapters.count == 3)
+        #expect(qaExchange.citations.first?.cueSeq == 3)
+        #expect(try await jobRepo.list(videoId: video.id).isEmpty)
 
         // 5. Add a manual chapter, verify coexistence with AI chapters, and delete one chapter.
         let manualChapter = Chapter(

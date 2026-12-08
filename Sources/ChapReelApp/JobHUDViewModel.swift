@@ -3,7 +3,7 @@ import ChapReelJobs
 import Foundation
 import Observation
 
-/// Tracks background AI tasks for the toolbar Job HUD button and popover.
+/// Tracks background subtitle transcription tasks for the toolbar Job HUD button and popover.
 @MainActor
 @Observable
 final class JobHUDViewModel {
@@ -33,7 +33,8 @@ final class JobHUDViewModel {
 
     func loadInitialJobs() async {
         guard let active = try? await jobQueue?.listActiveJobs() else { return }
-        jobs = active; onJobsChanged?()
+        jobs = active.filter { $0.jobType == .asr }
+        onJobsChanged?()
     }
 
     private func apply(_ event: JobProgressEvent) async {
@@ -43,7 +44,7 @@ final class JobHUDViewModel {
             jobs[idx].progress = event.progress; jobs[idx].errorMessage = event.errorMessage; jobs[idx].updatedAt = Date()
             onJobsChanged?()
             if isTerminal { onJobTerminal?(jobs[idx].videoId) }
-        } else if let fetched = try? await jobRepository?.fetch(id: event.jobId) {
+        } else if let fetched = try? await jobRepository?.fetch(id: event.jobId), fetched.jobType == .asr {
             jobs.insert(fetched, at: 0)
             if jobs.count > 20 { jobs = Array(jobs.prefix(20)) }
             onJobsChanged?()

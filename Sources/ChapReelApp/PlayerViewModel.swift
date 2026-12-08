@@ -114,6 +114,8 @@ final class PlayerViewModel {
         catch { errorMessage = "加载字幕失败：\(error.localizedDescription)" }
     }
 
+    func dismissErrorMessage() { errorMessage = nil }
+
     func dismissStatusMessage() {
         statusDismissTask?.cancel()
         statusDismissTask = nil
@@ -135,6 +137,7 @@ final class PlayerViewModel {
 
     func stop() async {
         await persistCurrentProgressNow(); await engine.stop()
+        errorMessage = nil
         dismissStatusMessage()
         currentVideo = nil; chapters = []; audioTracks = []; subtitleTracks = []
     }

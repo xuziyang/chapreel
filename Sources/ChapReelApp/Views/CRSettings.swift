@@ -89,6 +89,21 @@ struct CRSettingsSheet: View {
                 Button("刷新环境状态") { subtitleVM.refreshRuntimeStatus() }.buttonStyle(CRSecondaryButtonStyle())
                 Button("清理本地模型缓存") { subtitleVM.clearModelCache() }.buttonStyle(CRSecondaryButtonStyle()); Spacer()
             }
+            if let error = subtitleVM.lastError {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(error).font(CRFont.bodySmall).foregroundStyle(CRTheme.red).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { subtitleVM.dismissError() } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(CRTheme.textTertiary)
+                    }.buttonStyle(.plain).help("关闭错误提示").accessibilityLabel("关闭错误提示")
+                }
+            } else if let notice = subtitleVM.lastNotice {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(notice).font(CRFont.bodySmall).foregroundStyle(CRTheme.green).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { subtitleVM.dismissNotice() } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(CRTheme.textTertiary)
+                    }.buttonStyle(.plain).help("关闭提示").accessibilityLabel("关闭提示")
+                }
+            }
         }
     }
 
@@ -121,7 +136,16 @@ struct CRSettingsSheet: View {
                     Button("保存配置") { Task { await analysisVM.saveLLMConfiguration() } }.buttonStyle(CRSecondaryButtonStyle())
                     Button(analysisVM.isTestingConnection ? "测试中…" : "测试连接") { Task { await analysisVM.testConnection() } }.buttonStyle(CRPrimaryButtonStyle()).disabled(analysisVM.isTestingConnection); Spacer()
                 }
-                if let msg = analysisVM.connectionTestMessage { Text(msg).font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary) }
+                if let msg = analysisVM.connectionTestMessage {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(msg).font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary).frame(maxWidth: .infinity, alignment: .leading)
+                        if !analysisVM.isTestingConnection {
+                            Button { analysisVM.dismissConnectionTestMessage() } label: {
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(CRTheme.textTertiary)
+                            }.buttonStyle(.plain).help("关闭提示").accessibilityLabel("关闭提示")
+                        }
+                    }
+                }
             }.crCard(padding: 14)
         }
     }
@@ -156,9 +180,9 @@ struct CRJobPanel: View {
     @Bindable var appState: AppState; @Bindable var hudVM: JobHUDViewModel
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack { Text("后台任务").font(CRFont.headline).foregroundStyle(CRTheme.textPrimary); Spacer(); Text("\(hudVM.activeJobs.count) 个进行中").font(CRFont.monoSmall).foregroundStyle(CRTheme.textSecondary) }
+            HStack { Text("转录字幕任务").font(CRFont.headline).foregroundStyle(CRTheme.textPrimary); Spacer(); Text("\(hudVM.activeJobs.count) 个进行中").font(CRFont.monoSmall).foregroundStyle(CRTheme.textSecondary) }
             if hudVM.jobs.isEmpty {
-                Text("当前没有正在运行或排队的后台任务。").font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary).frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 16)
+                Text("当前没有正在运行或排队的转录字幕任务。").font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary).frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 16)
             } else {
                 ScrollView { LazyVStack(spacing: 8) { ForEach(hudVM.jobs) { jobRow($0) } } }.frame(maxHeight: 280)
             }
@@ -167,9 +191,10 @@ struct CRJobPanel: View {
 
     private func jobRow(_ job: AIJob) -> some View {
         let tint: Color = switch job.status { case .queued: CRTheme.textSecondary; case .running: CRTheme.accentText; case .completed: CRTheme.green; case .failed: CRTheme.red; case .cancelled: CRTheme.amber }
+        let title = appState.allVideos.first(where: { $0.id == job.videoId })?.title ?? CRJobLabels.title(for: job.jobType)
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(CRJobLabels.title(for: job.jobType)).font(CRFont.bodySmallMedium).foregroundStyle(CRTheme.textPrimary)
+                Text(title).font(CRFont.bodySmallMedium).foregroundStyle(CRTheme.textPrimary).lineLimit(1).truncationMode(.tail)
                 CRChip(text: CRJobLabels.statusText(for: job.status), tint: tint); Spacer()
                 if job.status == .running || job.status == .queued { Button("取消") { Task { await hudVM.cancel(jobId: job.id) } }.buttonStyle(CRSecondaryButtonStyle(height: 22, horizontalPadding: 8)) }
                 else if job.status == .failed { Button("重试") { Task { await appState.retryJob(job) } }.buttonStyle(CRSecondaryButtonStyle(height: 22, horizontalPadding: 8)) }
@@ -186,7 +211,7 @@ struct CRJobPanel: View {
 
 enum CRJobLabels {
     static func title(for type: AIJobType) -> String {
-        switch type { case .asr: "本地语音识别"; case .summarize: "AI 视频总结"; case .chapters: "智能章节划分"; case .chapterSummary: "章节摘要"; case .qa: "AI 视频问答"; case .highlights: "精彩片段" }
+        switch type { case .asr: "转录字幕"; case .summarize: "AI 视频总结"; case .chapters: "智能章节划分"; case .chapterSummary: "章节摘要"; case .qa: "AI 视频问答"; case .highlights: "精彩片段" }
     }
     static func statusText(for status: AIJobStatus) -> String {
         switch status { case .queued: "排队中"; case .running: "进行中"; case .completed: "已完成"; case .failed: "失败"; case .cancelled: "已取消" }
@@ -204,7 +229,7 @@ struct CRCloudConsentSheet: View {
                     Text("用途：\(analysisVM.pendingConsentPurpose?.label ?? "AI 分析") · 主机：\(analysisVM.llmConfig.baseURL.host ?? "remote")").font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary)
                 }
             }
-            Text("ChapReel 永远不会上传本地视频或音频文件，仅将当前视频的纯字幕文本发送给您配置的外部模型端点。")
+            Text("ChapReel 永远不会上传本地视频或音频文件，仅将当前视频的纯字幕文本及您附加的参考资料文本发送给您配置的外部模型端点。")
                 .font(CRFont.bodySmall).foregroundStyle(CRTheme.textBodyMuted).lineSpacing(3).crCard(padding: 12, fill: CRTheme.card)
             Toggle("记住此主机的选择（之后不再弹窗）", isOn: $analysisVM.rememberCloudConsent).font(CRFont.bodySmall)
             HStack {

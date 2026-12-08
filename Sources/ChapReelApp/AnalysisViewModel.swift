@@ -1,7 +1,6 @@
 import AppKit
 import ChapReelAI
 import ChapReelCore
-import ChapReelJobs
 import Foundation
 import Observation
 import UniformTypeIdentifiers
@@ -19,22 +18,44 @@ enum AppSettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum CloudConsentPurpose: Sendable {
-    case summary, chapters, chapterSummary, qa
+    case summary, chapters, chapterSummary, qa, calibrateSubtitles
     var label: String {
         switch self {
         case .summary: return "AI 视频总结"
         case .chapters: return "智能章节划分"
         case .chapterSummary: return "按章节生成总结"
         case .qa: return "AI 视频问答"
+        case .calibrateSubtitles: return "AI 字幕校准"
         }
     }
 }
 
-struct AnalysisJobRunState {
+enum AnalysisFeedbackScope: Hashable {
+    case summary, chapters, qa, calibration, references
+}
+
+enum AnalysisOperation: Hashable, Sendable {
+    case summary, chapters, chapterSummary, qa, calibrateSubtitles
+
+    var feedbackScope: AnalysisFeedbackScope {
+        switch self {
+        case .summary: return .summary
+        case .chapters, .chapterSummary: return .chapters
+        case .qa: return .qa
+        case .calibrateSubtitles: return .calibration
+        }
+    }
+}
+
+struct AnalysisRunState: Equatable {
     var isRunning = false
-    var jobId: UUID?
     var stageLabel: String?
     var progress: Double = 0
+}
+
+private struct AnalysisRunKey: Hashable {
+    let videoId: UUID
+    let operation: AnalysisOperation
 }
 
 private enum PendingConsentAction {
@@ -42,7 +63,7 @@ private enum PendingConsentAction {
     case chapters(VideoItem, [SubtitleCue], String)
     case chapterSummary(VideoItem, UUID?, [SubtitleCue], String, [Chapter])
     case qa(VideoItem, String, [SubtitleCue], String, Int64?, [Chapter])
-    case retry(AIJob, VideoItem, [SubtitleCue], [Chapter], String)
+    case calibrateSubtitles(VideoItem, [SubtitleCue], String)
 
     var purpose: CloudConsentPurpose {
         switch self {
@@ -50,13 +71,7 @@ private enum PendingConsentAction {
         case .chapters: return .chapters
         case .chapterSummary: return .chapterSummary
         case .qa: return .qa
-        case .retry(let job, _, _, _, _):
-            switch job.jobType {
-            case .chapters: return .chapters
-            case .chapterSummary: return .chapterSummary
-            case .qa: return .qa
-            default: return .summary
-            }
+        case .calibrateSubtitles: return .calibrateSubtitles
         }
     }
 }
@@ -74,16 +89,21 @@ final class AnalysisViewModel {
     var scrubHoverChapter: Chapter?
     var scrubHoverFraction: Double?
 
-    var summaryJob = AnalysisJobRunState()
-    var chaptersJob = AnalysisJobRunState()
-    var chapterSummaryJob = AnalysisJobRunState()
-    var qaJob = AnalysisJobRunState()
-    var summarizingChapterId: UUID?
+    var summaryState: AnalysisRunState { state(for: .summary) }
+    var chaptersState: AnalysisRunState { state(for: .chapters) }
+    var chapterSummaryState: AnalysisRunState { state(for: .chapterSummary) }
+    var qaState: AnalysisRunState { state(for: .qa) }
+    var calibrationState: AnalysisRunState { state(for: .calibrateSubtitles) }
+
+    var references: [ReferenceMaterial] = []
+    var isReferencesExpanded: Bool = false
+    var referenceURLDraft: String = ""
+    var isAddingReference: Bool = false
 
     var qaExchanges: [VideoQAExchange] = []
     var qaDraft: String = ""
-    var lastError: String?
-    var lastNotice: String?
+    private var noticesByScope: [AnalysisFeedbackScope: String] = [:]
+    private var errorsByScope: [AnalysisFeedbackScope: String] = [:]
 
     var llmConfig: LLMConfiguration
     var baseURLText: String
@@ -102,31 +122,36 @@ final class AnalysisViewModel {
     var editChapterTitle: String = ""
     var editChapterSummary: String = ""
     var editChapterStartTimeText: String = ""
-    var isAddingChapter: Bool = false
-    var newChapterTitle: String = ""
-    var newChapterSummary: String = ""
-    var newChapterStartTimeText: String = ""
 
     var onChaptersChanged: (([Chapter]) -> Void)?
+    var onAnalysisPersisted: ((UUID) -> Void)?
+    var onSubtitlesCalibrated: ((UUID) -> Void)?
 
     private let analysisRepository: (any AnalysisRepository)?
-    private let jobQueue: JobQueue?
+    private let referenceRepository: (any ReferenceMaterialRepository)?
+    private let subtitleRepository: (any SubtitleRepository)?
     private let secretStore: any SecretStore
     private let transport: any HTTPTransport
     private let userDefaults: UserDefaults
     private var currentVideoId: UUID?
+    private var runStates: [AnalysisRunKey: AnalysisRunState] = [:]
+    @ObservationIgnored private var activeTasks: [AnalysisRunKey: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeRunIds: [AnalysisRunKey: UUID] = [:]
+    @ObservationIgnored private var noticeDismissTasks: [AnalysisFeedbackScope: Task<Void, Never>] = [:]
+    @ObservationIgnored private var connectionMessageDismissTask: Task<Void, Never>?
     private var lastPositionMs: Int64 = 0
-    private var eventStreamTask: Task<Void, Never>?
 
     init(
         analysisRepository: (any AnalysisRepository)?,
-        jobQueue: JobQueue?,
+        referenceRepository: (any ReferenceMaterialRepository)? = nil,
+        subtitleRepository: (any SubtitleRepository)? = nil,
         secretStore: any SecretStore = FileSecretStore(),
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         userDefaults: UserDefaults = .standard
     ) {
         self.analysisRepository = analysisRepository
-        self.jobQueue = jobQueue
+        self.referenceRepository = referenceRepository
+        self.subtitleRepository = subtitleRepository
         self.secretStore = secretStore
         self.transport = transport
         self.userDefaults = userDefaults
@@ -136,7 +161,6 @@ final class AnalysisViewModel {
         self.llmConfig = loadedConfig
         self.baseURLText = loadedConfig.baseURL.absoluteString
         self.consentedCloudHosts = Set(userDefaults.stringArray(forKey: Self.consentedHostsDefaultsKey) ?? [])
-        startObservingJobEvents()
         Task { await refreshAPIKeyState() }
     }
 
@@ -165,26 +189,24 @@ final class AnalysisViewModel {
 
     func loadAnalysis(for video: VideoItem?) async {
         if video?.id != currentVideoId {
+            if let previousId = currentVideoId {
+                cancel(.qa, for: previousId)
+            }
             qaExchanges = []
             qaDraft = ""
-            if let qaJobId = qaJob.jobId { await jobQueue?.cancel(jobId: qaJobId) }
-            summaryJob = AnalysisJobRunState()
-            chaptersJob = AnalysisJobRunState()
-            chapterSummaryJob = AnalysisJobRunState()
-            qaJob = AnalysisJobRunState()
-            summarizingChapterId = nil
+            references = []
+            referenceURLDraft = ""
             cancelCloudConsent()
         }
         currentVideoId = video?.id
-        lastError = nil
-        lastNotice = nil
+        clearAllFeedback()
         cancelEditChapter()
-        cancelAddChapter()
         scrubHoverChapter = nil
 
         guard let video, let analysisRepository else {
             summary = nil
             chapters = []
+            references = []
             activeChapterId = nil
             onChaptersChanged?([])
             return
@@ -193,21 +215,21 @@ final class AnalysisViewModel {
         do {
             async let loadedSummary = analysisRepository.fetchLatestSummary(videoId: video.id)
             async let loadedChapters = analysisRepository.fetchChapters(videoId: video.id)
+            async let loadedReferences = fetchReferences(videoId: video.id)
             summary = try await loadedSummary
             chapters = (try await loadedChapters).sortedByTimeline()
+            references = (try? await loadedReferences) ?? []
             onChaptersChanged?(chapters)
             updatePlaybackPosition(ms: lastPositionMs)
-
-            if let jobs = try? await jobQueue?.listJobs(videoId: video.id) {
-                for job in jobs where job.status == .queued || job.status == .running {
-                    if let keyPath = jobKeyPath(for: job.jobType) {
-                        self[keyPath: keyPath] = AnalysisJobRunState(isRunning: true, jobId: job.id, stageLabel: job.stageLabel, progress: job.progress)
-                    }
-                }
-            }
         } catch {
-            lastError = "加载 AI 分析结果失败：\(error.localizedDescription)"
+            let message = "加载 AI 分析结果失败：\(error.localizedDescription)"
+            showError(message, in: .summary)
+            showError(message, in: .chapters)
         }
+    }
+
+    private func fetchReferences(videoId: UUID) async throws -> [ReferenceMaterial] {
+        try await referenceRepository?.fetch(videoId: videoId) ?? []
     }
 
     func updatePlaybackPosition(ms positionMs: Int64) {
@@ -245,7 +267,7 @@ final class AnalysisViewModel {
     func applyPreset(_ preset: LLMConfiguration) {
         llmConfig = preset
         baseURLText = preset.baseURL.absoluteString
-        connectionTestMessage = nil
+        dismissConnectionTestMessage()
         Task { await refreshAPIKeyState() }
     }
 
@@ -267,12 +289,12 @@ final class AnalysisViewModel {
               let scheme = parsed.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
               parsed.host != nil else {
-            connectionTestMessage = "无效的 Base URL，请输入完整的 http:// 或 https:// 地址。"
+            showConnectionTestMessage("无效的 Base URL，请输入完整的 http:// 或 https:// 地址。")
             return false
         }
         let trimmedModel = llmConfig.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedModel.isEmpty else {
-            connectionTestMessage = "请输入模型名称（Model Name）。"
+            showConnectionTestMessage("请输入模型名称（Model Name）。")
             return false
         }
         llmConfig.baseURL = parsed
@@ -289,10 +311,10 @@ final class AnalysisViewModel {
                 try await secretStore.saveSecret(trimmedKey, forAccount: account)
                 hasStoredAPIKey = true
             }
-            connectionTestMessage = "配置已保存（API Key 已保存在本地受限权限文件中）。"
+            showConnectionTestMessage("配置已保存（API Key 已保存在本地受限权限文件中）。", autoDismissAfter: .seconds(3.5))
             return true
         } catch {
-            connectionTestMessage = "保存本地凭据失败：\(error.localizedDescription)"
+            showConnectionTestMessage("保存本地凭据失败：\(error.localizedDescription)")
             return false
         }
     }
@@ -300,7 +322,7 @@ final class AnalysisViewModel {
     func testConnection() async {
         guard await saveLLMConfiguration() else { return }
         isTestingConnection = true
-        connectionTestMessage = "正在测试模型连接..."
+        showConnectionTestMessage("正在测试模型连接...")
         defer { isTestingConnection = false }
         do {
             let provider = try await LLMProviderFactory.makeProvider(configuration: llmConfig, secretStore: secretStore, transport: transport)
@@ -308,41 +330,175 @@ final class AnalysisViewModel {
                 systemPrompt: "Reply with OK.", userPrompt: "ping", model: llmConfig.modelName,
                 temperature: 0, maxTokens: 16, responseJSONObject: false
             ))
-            connectionTestMessage = "连接成功：\(reply.prefix(80))"
+            showConnectionTestMessage("连接成功：\(reply.prefix(80))", autoDismissAfter: .seconds(5))
         } catch {
-            connectionTestMessage = "连接失败：\(error.localizedDescription)"
+            showConnectionTestMessage("连接失败：\(error.localizedDescription)")
         }
     }
 
     func requestSummaryGeneration(for video: VideoItem, cues: [SubtitleCue], language: String) async {
-        guard validateTranscript(cues) else { return }
+        guard validateTranscript(cues, in: .summary) else { return }
         await gateOrExecute(.summary(video, cues, language))
     }
 
     func requestChapterGeneration(for video: VideoItem, cues: [SubtitleCue], language: String) async {
-        guard validateTranscript(cues) else { return }
+        guard validateTranscript(cues, in: .chapters) else { return }
         await gateOrExecute(.chapters(video, cues, language))
     }
 
     func requestChapterSummary(for video: VideoItem, chapterId: UUID?, cues: [SubtitleCue], language: String) async {
-        guard validateTranscript(cues) else { return }
-        guard !chapters.isEmpty else { lastError = "请先划分章节，再生成分章总结。"; return }
-        if let chapterId, !chapters.contains(where: { $0.id == chapterId }) { lastError = "找不到要总结的章节。"; return }
-        guard !chapterSummaryJob.isRunning else { return }
+        guard validateTranscript(cues, in: .chapters) else { return }
+        guard !chapters.isEmpty else { showError("请先划分章节，再生成分章总结。", in: .chapters); return }
+        if let chapterId, !chapters.contains(where: { $0.id == chapterId }) { showError("找不到要总结的章节。", in: .chapters); return }
+        guard runStates[AnalysisRunKey(videoId: video.id, operation: .chapterSummary)]?.isRunning != true else { return }
         await gateOrExecute(.chapterSummary(video, chapterId, cues, language, chapters))
     }
 
     func requestAnswer(for video: VideoItem, question: String, cues: [SubtitleCue], language: String) async {
-        guard validateTranscript(cues) else { return }
+        guard validateTranscript(cues, in: .qa) else { return }
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { lastError = "请输入要提问的内容。"; return }
-        guard !qaJob.isRunning else { return }
+        guard !trimmed.isEmpty else { showError("请输入要提问的内容。", in: .qa); return }
+        guard runStates[AnalysisRunKey(videoId: video.id, operation: .qa)]?.isRunning != true else { return }
         await gateOrExecute(.qa(video, trimmed, cues, language, lastPositionMs, chapters))
     }
 
-    func retryJob(_ job: AIJob, video: VideoItem, cues: [SubtitleCue], chapters chapterOverride: [Chapter]? = nil, language: String) async {
-        guard validateTranscript(cues) else { return }
-        await gateOrExecute(.retry(job, video, cues, chapterOverride ?? chapters, language))
+    func requestSubtitleCalibration(for video: VideoItem, cues: [SubtitleCue], language: String) async {
+        guard validateTranscript(cues, in: .calibration) else { return }
+        guard runStates[AnalysisRunKey(videoId: video.id, operation: .calibrateSubtitles)]?.isRunning != true else { return }
+        await gateOrExecute(.calibrateSubtitles(video, cues, language))
+    }
+
+    func importReferenceFiles(urls: [URL], for video: VideoItem) async {
+        guard !urls.isEmpty, let referenceRepository else { return }
+        isAddingReference = true
+        defer { isAddingReference = false }
+        dismissError(in: .references)
+
+        let outcome = await Task.detached(priority: .userInitiated) { () -> (materials: [ReferenceMaterial], errors: [String]) in
+            let extractor = ReferenceMaterialExtractor()
+            var materials: [ReferenceMaterial] = []
+            var errors: [String] = []
+            for url in urls {
+                do {
+                    materials.append(try extractor.extractFromFile(url: url, videoId: video.id))
+                } catch {
+                    errors.append("\(url.lastPathComponent)：\(error.localizedDescription)")
+                }
+            }
+            return (materials, errors)
+        }.value
+
+        var savedCount = 0
+        var allErrors = outcome.errors
+        for material in outcome.materials {
+            do {
+                try await referenceRepository.upsert(material)
+                savedCount += 1
+            } catch {
+                allErrors.append("\(material.title)：\(error.localizedDescription)")
+            }
+        }
+
+        if currentVideoId == video.id {
+            references = (try? await referenceRepository.fetch(videoId: video.id)) ?? references
+        }
+        if savedCount > 0 && allErrors.isEmpty {
+            showNotice("已添加 \(savedCount) 份参考资料", in: .references)
+        } else if savedCount > 0 {
+            showError("已添加 \(savedCount) 份，部分失败：\(allErrors.first ?? "")", in: .references)
+        } else if let firstError = allErrors.first {
+            showError(firstError, in: .references)
+        }
+    }
+
+    func addReferenceURL(for video: VideoItem) async {
+        let raw = referenceURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { showError("请输入网页 URL。", in: .references); return }
+        guard let referenceRepository else { return }
+
+        isAddingReference = true
+        defer { isAddingReference = false }
+        dismissError(in: .references)
+
+        let http = transport
+        do {
+            let material = try await ReferenceMaterialExtractor(transport: http).extractFromURL(raw, videoId: video.id)
+            try await referenceRepository.upsert(material)
+            if currentVideoId == video.id {
+                references = (try? await referenceRepository.fetch(videoId: video.id)) ?? references
+                referenceURLDraft = ""
+            }
+            showNotice("已添加网页资料：\(material.title)", in: .references)
+        } catch {
+            showError(error.localizedDescription, in: .references)
+        }
+    }
+
+    func deleteReference(_ material: ReferenceMaterial) async {
+        guard let referenceRepository else { return }
+        do {
+            try await referenceRepository.delete(id: material.id)
+            references.removeAll { $0.id == material.id }
+            showNotice("已移除参考资料", in: .references)
+        } catch {
+            showError("移除参考资料失败：\(error.localizedDescription)", in: .references)
+        }
+    }
+
+    func notice(for scope: AnalysisFeedbackScope) -> String? { noticesByScope[scope] }
+    func error(for scope: AnalysisFeedbackScope) -> String? { errorsByScope[scope] }
+
+    func showNotice(_ message: String, in scope: AnalysisFeedbackScope, autoDismissAfter duration: Duration = .seconds(3.5)) {
+        noticeDismissTasks[scope]?.cancel()
+        errorsByScope.removeValue(forKey: scope)
+        noticesByScope[scope] = message
+        noticeDismissTasks[scope] = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            self?.noticesByScope.removeValue(forKey: scope)
+            self?.noticeDismissTasks.removeValue(forKey: scope)
+        }
+    }
+
+    func dismissNotice(in scope: AnalysisFeedbackScope) {
+        noticeDismissTasks[scope]?.cancel()
+        noticeDismissTasks.removeValue(forKey: scope)
+        noticesByScope.removeValue(forKey: scope)
+    }
+
+    func showError(_ message: String, in scope: AnalysisFeedbackScope) {
+        dismissNotice(in: scope)
+        errorsByScope[scope] = message
+    }
+
+    func dismissError(in scope: AnalysisFeedbackScope) {
+        errorsByScope.removeValue(forKey: scope)
+    }
+
+    func clearAllFeedback() {
+        for task in noticeDismissTasks.values { task.cancel() }
+        noticeDismissTasks.removeAll()
+        noticesByScope.removeAll()
+        errorsByScope.removeAll()
+    }
+
+    func dismissConnectionTestMessage() {
+        connectionMessageDismissTask?.cancel()
+        connectionMessageDismissTask = nil
+        connectionTestMessage = nil
+    }
+
+    private func showConnectionTestMessage(_ message: String, autoDismissAfter duration: Duration? = nil) {
+        connectionMessageDismissTask?.cancel()
+        connectionMessageDismissTask = nil
+        connectionTestMessage = message
+        guard let duration else { return }
+        connectionMessageDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            self?.connectionTestMessage = nil
+            self?.connectionMessageDismissTask = nil
+        }
     }
 
     func confirmCloudConsent() async {
@@ -358,10 +514,10 @@ final class AnalysisViewModel {
         pendingAction = nil
     }
 
-    private func validateTranscript(_ cues: [SubtitleCue]) -> Bool {
-        lastError = nil
-        lastNotice = nil
-        guard !cues.isEmpty else { lastError = LLMError.emptyTranscript.localizedDescription; return false }
+    private func validateTranscript(_ cues: [SubtitleCue], in scope: AnalysisFeedbackScope) -> Bool {
+        dismissError(in: scope)
+        dismissNotice(in: scope)
+        guard !cues.isEmpty else { showError(LLMError.emptyTranscript.localizedDescription, in: scope); return false }
         return true
     }
 
@@ -378,211 +534,262 @@ final class AnalysisViewModel {
 
     private func executeAction(_ action: PendingConsentAction) async {
         switch action {
-        case .summary(let v, let c, let l): await runPipelineJob(.summarize, video: v, cues: c, language: l)
-        case .chapters(let v, let c, let l): await runPipelineJob(.chapters, video: v, cues: c, language: l)
+        case .summary(let v, let c, let l):
+            await runDirectAnalysis(
+                operation: .summary,
+                video: v,
+                initialStage: "正在分析字幕生成总结...",
+                work: { pipeline, refs, progress in
+                    try await pipeline.generateSummary(video: v, cues: c, language: l, references: refs, onProgress: progress)
+                },
+                onSuccess: { summary in
+                    if self.currentVideoId == v.id {
+                        self.summary = summary
+                        self.showNotice("AI 视频总结已生成", in: .summary)
+                    }
+                    self.onAnalysisPersisted?(v.id)
+                }
+            )
+        case .chapters(let v, let c, let l):
+            await runDirectAnalysis(
+                operation: .chapters,
+                video: v,
+                initialStage: "正在分析字幕划分章节...",
+                work: { pipeline, refs, progress in
+                    try await pipeline.generateChapters(video: v, cues: c, language: l, references: refs, onProgress: progress)
+                },
+                onSuccess: { generated in
+                    if self.currentVideoId == v.id {
+                        self.chapters = generated.sortedByTimeline()
+                        self.onChaptersChanged?(self.chapters)
+                        self.updatePlaybackPosition(ms: self.lastPositionMs)
+                        self.showNotice("智能章节划分已完成", in: .chapters)
+                    }
+                    self.onAnalysisPersisted?(v.id)
+                }
+            )
         case .chapterSummary(let v, let chId, let c, let l, let snap):
-            await runPipelineJob(.chapterSummary, video: v, cues: c, chapters: snap, chapterId: chId, language: l)
+            await runDirectAnalysis(
+                operation: .chapterSummary,
+                video: v,
+                initialStage: "正在生成章节总结...",
+                work: { pipeline, refs, progress in
+                    try await pipeline.generateChapterSummaries(
+                        video: v, chapters: snap, cues: c, language: l, chapterId: chId, references: refs, onProgress: progress
+                    )
+                },
+                onSuccess: { updatedChapters in
+                    if self.currentVideoId == v.id {
+                        self.chapters = updatedChapters.sortedByTimeline()
+                        self.onChaptersChanged?(self.chapters)
+                        self.updatePlaybackPosition(ms: self.lastPositionMs)
+                        self.showNotice("章节总结已生成", in: .chapters)
+                    }
+                    self.onAnalysisPersisted?(v.id)
+                },
+                onEndedWithoutSuccess: { [weak self] in
+                    guard let self else { return }
+                    if self.currentVideoId == v.id, let analysisRepository = self.analysisRepository,
+                       let fetched = try? await analysisRepository.fetchChapters(videoId: v.id) {
+                        self.chapters = fetched.sortedByTimeline()
+                        self.onChaptersChanged?(self.chapters)
+                        self.updatePlaybackPosition(ms: self.lastPositionMs)
+                    }
+                    self.onAnalysisPersisted?(v.id)
+                }
+            )
         case .qa(let v, let q, let c, let l, let focusMs, let snap):
             qaDraft = ""
-            await executeQA(video: v, question: q, cues: c, chapters: snap, language: l, focusMs: focusMs, existingJob: nil)
-        case .retry(let job, let v, let c, let jobCh, let l):
-            switch job.jobType {
-            case .summarize, .chapters:
-                await runPipelineJob(job.jobType, video: v, cues: c, language: l, existingJob: job)
-            case .chapterSummary:
-                let chId = job.payloadJSON.flatMap { try? JSONDecoder().decode(ChapterSummaryJobPayload.self, from: Data($0.utf8)) }?.chapterId
-                await runPipelineJob(.chapterSummary, video: v, cues: c, chapters: jobCh, chapterId: chId, language: l, existingJob: job)
-            case .qa:
-                guard let json = job.payloadJSON,
-                      let payload = try? JSONDecoder().decode(VideoQuestionJobPayload.self, from: Data(json.utf8)),
-                      !payload.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    lastError = "无法重试该提问：缺少原始问题。"
-                    return
+            let history = qaExchanges
+            await runDirectAnalysis(
+                operation: .qa,
+                video: v,
+                initialStage: "正在根据字幕回答...",
+                initialProgress: 0.08,
+                work: { pipeline, refs, _ in
+                    try await pipeline.answerQuestion(
+                        video: v, question: q, cues: c, chapters: snap, language: l, focusMs: focusMs, priorExchanges: history, references: refs
+                    )
+                },
+                onSuccess: { exchange in
+                    if self.currentVideoId == v.id {
+                        self.qaExchanges.append(exchange)
+                    }
                 }
-                await executeQA(video: v, question: payload.question, cues: c, chapters: jobCh, language: l, focusMs: payload.focusMs, existingJob: job)
-            default: break
-            }
+            )
+        case .calibrateSubtitles(let v, let c, let l):
+            let subRepo = subtitleRepository
+            await runDirectAnalysis(
+                operation: .calibrateSubtitles,
+                video: v,
+                initialStage: "正在校准字幕...",
+                work: { pipeline, refs, progress in
+                    try await pipeline.calibrateSubtitles(
+                        video: v, cues: c, language: l, references: refs, subtitleRepository: subRepo, onProgress: progress
+                    )
+                },
+                onSuccess: { result in
+                    self.onSubtitlesCalibrated?(v.id)
+                    if self.currentVideoId == v.id {
+                        let msg = result.correctedCount > 0 ? "字幕校准完成，共修正 \(result.correctedCount) 处" : "字幕校准完成，未发现需要修正的内容"
+                        self.showNotice(msg, in: .calibration)
+                    }
+                }
+            )
         }
     }
 
-    private func runPipelineJob(
-        _ type: AIJobType, video: VideoItem, cues: [SubtitleCue], chapters snap: [Chapter] = [],
-        chapterId: UUID? = nil, language: String, existingJob: AIJob? = nil
+    private func runDirectAnalysis<Result: Sendable>(
+        operation: AnalysisOperation,
+        video: VideoItem,
+        initialStage: String,
+        initialProgress: Double = 0.02,
+        work: @escaping @Sendable (VideoAnalysisPipeline, [ReferenceMaterial], @escaping @Sendable (Double, String) -> Void) async throws -> Result,
+        onSuccess: @escaping @MainActor (Result) -> Void,
+        onEndedWithoutSuccess: (@MainActor () async -> Void)? = nil
     ) async {
-        if type == .chapterSummary { summarizingChapterId = chapterId }
-        let payload = (type == .chapterSummary && existingJob == nil) ? Self.encodeJSON(ChapterSummaryJobPayload(chapterId: chapterId)) : nil
-        let stage = existingJob == nil ? "正在加入队列..." : "正在重试任务..."
-        await runAnalysisJob(type: type, video: video, existingJob: existingJob, payloadJSON: payload, initialStage: stage) { pipeline, progress in
-            switch type {
-            case .summarize: _ = try await pipeline.generateSummary(video: video, cues: cues, language: language, onProgress: progress)
-            case .chapters: _ = try await pipeline.generateChapters(video: video, cues: cues, language: language, onProgress: progress)
-            case .chapterSummary:
-                _ = try await pipeline.generateChapterSummaries(
-                    video: video, chapters: snap, cues: cues, language: language, chapterId: chapterId, onProgress: progress
-                )
-            default: break
-            }
+        let scope = operation.feedbackScope
+        dismissError(in: scope)
+        dismissNotice(in: scope)
+        guard let analysisRepository else {
+            showError("数据库尚未初始化，无法运行 AI 分析。", in: scope)
+            return
         }
-    }
-
-    private func executeQA(
-        video: VideoItem, question: String, cues: [SubtitleCue], chapters: [Chapter],
-        language: String, focusMs: Int64?, existingJob: AIJob?
-    ) async {
-        let history = qaExchanges
-        let box = QAResultBox()
-        let payload = existingJob == nil ? Self.encodeJSON(VideoQuestionJobPayload(question: question, focusMs: focusMs)) : nil
-        await runAnalysisJob(
-            type: .qa, video: video, existingJob: existingJob, payloadJSON: payload,
-            initialStage: existingJob == nil ? "正在根据字幕回答..." : "正在重试回答...", initialProgress: existingJob == nil ? 0.08 : 0, qaBox: box
-        ) { pipeline, _ in
-            await box.set(try await pipeline.answerQuestion(
-                video: video, question: question, cues: cues, chapters: chapters, language: language, focusMs: focusMs, priorExchanges: history
-            ))
-        }
-    }
-
-    private func runAnalysisJob(
-        type: AIJobType, video: VideoItem, existingJob: AIJob?, payloadJSON: String? = nil,
-        initialStage: String, initialProgress: Double = 0.02, qaBox: QAResultBox? = nil,
-        work: @escaping @Sendable (VideoAnalysisPipeline, @escaping @Sendable (Double, String) -> Void) async throws -> Void
-    ) async {
-        lastError = nil
-        lastNotice = nil
-        guard let analysisRepository, let jobQueue else { lastError = "数据库尚未初始化，无法运行 AI 分析。"; return }
-        guard let keyPath = jobKeyPath(for: type), existingJob != nil || !self[keyPath: keyPath].isRunning else { return }
+        let key = AnalysisRunKey(videoId: video.id, operation: operation)
+        guard activeTasks[key] == nil else { return }
 
         let (config, store, http) = (llmConfig, secretStore, transport)
-        self[keyPath: keyPath] = AnalysisJobRunState(isRunning: true, jobId: existingJob?.id, stageLabel: initialStage, progress: initialProgress)
+        let refsSnapshot: [ReferenceMaterial]
+        if currentVideoId == video.id {
+            refsSnapshot = references
+        } else {
+            refsSnapshot = (try? await referenceRepository?.fetch(videoId: video.id)) ?? []
+        }
 
-        do {
-            let jobWork: JobWork = { reportProgress in
+        let runId = UUID()
+        activeRunIds[key] = runId
+        runStates[key] = AnalysisRunState(isRunning: true, stageLabel: initialStage, progress: initialProgress)
+
+        let reportProgress: @Sendable (Double, String) -> Void = { [weak self] progress, stage in
+            let target = self
+            Task { @MainActor in
+                target?.updateProgress(for: key, runId: runId, progress: progress, stageLabel: stage)
+            }
+        }
+
+        let task = Task { [weak self] in
+            do {
                 let provider = try await LLMProviderFactory.makeProvider(configuration: config, secretStore: store, transport: http)
                 let pipeline = VideoAnalysisPipeline(
                     provider: provider,
                     analysisRepository: analysisRepository,
                     modelName: config.modelName,
                     chapterMaxCharactersPerChunk: VideoAnalysisPipeline.defaultChapterChunkCharacters(isLocalEndpoint: config.isLocalEndpoint),
+                    referenceMaxCharacters: ReferenceContextBuilder.defaultMaxCharacters(isLocalEndpoint: config.isLocalEndpoint),
                     maxConcurrentRequests: VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: config.isLocalEndpoint)
                 )
-                try await work(pipeline) { p, s in Task { await reportProgress(s, p) } }
-                if type == .qa { await reportProgress("回答已生成", 1.0) }
-            }
-            let job = if let existingJob {
-                try await jobQueue.retry(jobId: existingJob.id, work: jobWork)
-            } else {
-                try await jobQueue.enqueue(videoId: video.id, jobType: type, payloadJSON: payloadJSON, work: jobWork)
-            }
-            self[keyPath: keyPath].jobId = job.id
-
-            let finalStatus = await jobQueue.waitUntilFinished(jobId: job.id)
-            let stillCurrent = currentVideoId == video.id
-            self[keyPath: keyPath] = AnalysisJobRunState()
-            if type == .chapterSummary { summarizingChapterId = nil }
-            guard stillCurrent else { return }
-            await applyCompletion(type: type, status: finalStatus, jobId: job.id, videoId: video.id, analysisRepository: analysisRepository, jobQueue: jobQueue, qaBox: qaBox)
-        } catch {
-            self[keyPath: keyPath] = AnalysisJobRunState()
-            if type == .chapterSummary { summarizingChapterId = nil }
-            lastError = "无法启动 AI 任务：\(error.localizedDescription)"
-        }
-    }
-
-    private func applyCompletion(
-        type: AIJobType, status: AIJobStatus, jobId: UUID, videoId: UUID,
-        analysisRepository: any AnalysisRepository, jobQueue: JobQueue, qaBox: QAResultBox?
-    ) async {
-        if type == .chapters || type == .chapterSummary {
-            let fetched = (try? await analysisRepository.fetchChapters(videoId: videoId))?.sortedByTimeline() ?? chapters
-            if status == .completed || type == .chapterSummary {
-                chapters = fetched
-                onChaptersChanged?(fetched)
-                updatePlaybackPosition(ms: lastPositionMs)
+                let result = try await work(pipeline, refsSnapshot, reportProgress)
+                try Task.checkCancellation()
+                guard let self, self.activeRunIds[key] == runId else { return }
+                self.clearRunState(for: key)
+                onSuccess(result)
+            } catch {
+                let isCancelled = error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
+                guard let self, self.activeRunIds[key] == runId else { return }
+                self.clearRunState(for: key)
+                if let onEndedWithoutSuccess {
+                    await Task { @MainActor in await onEndedWithoutSuccess() }.value
+                }
+                if self.currentVideoId == video.id {
+                    if isCancelled {
+                        self.showNotice("已取消生成", in: scope)
+                    } else {
+                        self.showError(error.localizedDescription, in: scope)
+                    }
+                }
             }
         }
-        switch status {
-        case .completed:
-            if type == .summarize { summary = try? await analysisRepository.fetchLatestSummary(videoId: videoId); lastNotice = "AI 视频总结已生成" }
-            else if type == .chapters { lastNotice = "智能章节划分已完成" }
-            else if type == .chapterSummary { lastNotice = "章节总结已生成" }
-            else if type == .qa, let exchange = await qaBox?.get() { qaExchanges.append(exchange) }
-        case .cancelled: lastNotice = "AI 任务已取消"
-        case .failed: lastError = (try? await jobQueue.listJobs(videoId: videoId))?.first { $0.id == jobId }?.errorMessage ?? "AI 任务失败"
-        case .queued, .running: break
+        activeTasks[key] = task
+        await task.value
+    }
+
+    func cancel(_ operation: AnalysisOperation) {
+        guard let currentVideoId else { return }
+        cancel(operation, for: currentVideoId)
+    }
+
+    func cancel(_ operation: AnalysisOperation, for videoId: UUID) {
+        let key = AnalysisRunKey(videoId: videoId, operation: operation)
+        activeTasks[key]?.cancel()
+    }
+
+    func cancelAll(for videoId: UUID) {
+        for operation in [AnalysisOperation.summary, .chapters, .chapterSummary, .qa, .calibrateSubtitles] {
+            cancel(operation, for: videoId)
         }
     }
 
-    func cancelJob(type: AIJobType) async {
-        guard let keyPath = jobKeyPath(for: type), let jobId = self[keyPath: keyPath].jobId else { return }
-        await jobQueue?.cancel(jobId: jobId)
+    private func state(for operation: AnalysisOperation) -> AnalysisRunState {
+        guard let currentVideoId else { return AnalysisRunState() }
+        return runStates[AnalysisRunKey(videoId: currentVideoId, operation: operation)] ?? AnalysisRunState()
     }
 
-    private func jobKeyPath(for type: AIJobType) -> ReferenceWritableKeyPath<AnalysisViewModel, AnalysisJobRunState>? {
-        switch type {
-        case .summarize: return \.summaryJob
-        case .chapters: return \.chaptersJob
-        case .chapterSummary: return \.chapterSummaryJob
-        case .qa: return \.qaJob
-        default: return nil
-        }
+    private func updateProgress(for key: AnalysisRunKey, runId: UUID, progress: Double, stageLabel: String) {
+        guard activeRunIds[key] == runId else { return }
+        let clamped = progress.isFinite ? min(1.0, max(0.0, progress)) : 0.0
+        let current = runStates[key] ?? AnalysisRunState(isRunning: true)
+        runStates[key] = AnalysisRunState(
+            isRunning: true,
+            stageLabel: stageLabel,
+            progress: max(current.progress, clamped)
+        )
     }
 
-    func beginAddChapter(atMs positionMs: Int64) {
-        cancelEditChapter()
-        isAddingChapter = true
-        newChapterTitle = ""
-        newChapterSummary = ""
-        newChapterStartTimeText = TimestampFormatter.formatDisplay(max(0, positionMs))
+    private func clearRunState(for key: AnalysisRunKey) {
+        activeTasks.removeValue(forKey: key)
+        activeRunIds.removeValue(forKey: key)
+        runStates.removeValue(forKey: key)
     }
-
-    func cancelAddChapter() { isAddingChapter = false; newChapterTitle = ""; newChapterSummary = ""; newChapterStartTimeText = "" }
 
     func beginEditChapter(_ chapter: Chapter) {
-        cancelAddChapter()
         editingChapterId = chapter.id
         editChapterTitle = chapter.title
         editChapterSummary = chapter.summary ?? ""
         editChapterStartTimeText = TimestampFormatter.formatDisplay(chapter.startMs)
     }
 
-    func cancelEditChapter() { editingChapterId = nil; editChapterTitle = ""; editChapterSummary = ""; editChapterStartTimeText = "" }
+    func cancelEditChapter() {
+        editingChapterId = nil; editChapterTitle = ""; editChapterSummary = ""; editChapterStartTimeText = ""
+        dismissError(in: .chapters)
+    }
 
-    func commitChapterEditor(isNew: Bool, video: VideoItem, durationMs: Int64) async {
+    func commitChapterEditor(video: VideoItem, durationMs: Int64) async {
         guard let analysisRepository else { return }
-        let title = (isNew ? newChapterTitle : editChapterTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { lastError = "章节标题不能为空。"; return }
+        let title = editChapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { showError("章节标题不能为空。", in: .chapters); return }
 
         let effectiveDuration = max(video.durationMs, durationMs)
-        let rawTime = isNew ? newChapterStartTimeText : editChapterStartTimeText
         let startMs: Int64
         do {
-            let parsed = try TimestampFormatter.parseSubtitle(rawTime)
+            let parsed = try TimestampFormatter.parseSubtitle(editChapterStartTimeText)
             startMs = effectiveDuration > 0 ? min(max(0, parsed), effectiveDuration) : max(0, parsed)
         } catch {
-            lastError = "时间格式无效，请使用 MM:SS 或 HH:MM:SS。"
+            showError("时间格式无效，请使用 MM:SS 或 HH:MM:SS。", in: .chapters)
             return
         }
 
-        let summaryText = (isNew ? newChapterSummary : editChapterSummary).trimmingCharacters(in: .whitespacesAndNewlines)
-        let chapter: Chapter
-        if isNew {
-            chapter = Chapter(
-                videoId: video.id, source: .manual, seq: chapters.count + 1, title: title,
-                summary: summaryText.isEmpty ? nil : summaryText, startMs: startMs, endMs: max(startMs, effectiveDuration), isEdited: true
-            )
-        } else {
-            guard let id = editingChapterId, let existing = chapters.first(where: { $0.id == id }) else { cancelEditChapter(); return }
-            chapter = Chapter(
-                id: existing.id, videoId: existing.videoId, source: existing.source, seq: existing.seq, title: title,
-                summary: summaryText.isEmpty ? nil : summaryText, startMs: startMs, endMs: max(startMs, existing.endMs), isEdited: true
-            )
-        }
+        let summaryText = editChapterSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = editingChapterId, let existing = chapters.first(where: { $0.id == id }) else { cancelEditChapter(); return }
+        let chapter = Chapter(
+            id: existing.id, videoId: existing.videoId, source: existing.source, seq: existing.seq, title: title,
+            summary: summaryText.isEmpty ? nil : summaryText, startMs: startMs, endMs: max(startMs, existing.endMs), isEdited: true
+        )
         do {
             try await analysisRepository.upsertChapter(chapter)
-            if isNew { cancelAddChapter(); lastNotice = "已添加自定义章节" } else { cancelEditChapter() }
+            cancelEditChapter()
             await reloadChapters(videoId: video.id, effectiveDurationMs: effectiveDuration)
         } catch {
-            lastError = "保存章节失败：\(error.localizedDescription)"
+            showError("保存章节失败：\(error.localizedDescription)", in: .chapters)
         }
     }
 
@@ -593,7 +800,7 @@ final class AnalysisViewModel {
             if editingChapterId == chapter.id { cancelEditChapter() }
             await reloadChapters(videoId: video.id, effectiveDurationMs: max(video.durationMs, durationMs))
         } catch {
-            lastError = "删除章节失败：\(error.localizedDescription)"
+            showError("删除章节失败：\(error.localizedDescription)", in: .chapters)
         }
     }
 
@@ -613,7 +820,7 @@ final class AnalysisViewModel {
             onChaptersChanged?(fetched)
             updatePlaybackPosition(ms: lastPositionMs)
         } catch {
-            lastError = "刷新章节失败：\(error.localizedDescription)"
+            showError("刷新章节失败：\(error.localizedDescription)", in: .chapters)
         }
     }
 
@@ -622,7 +829,7 @@ final class AnalysisViewModel {
         let markdown = MarkdownSummaryExporter.export(videoTitle: video.title, summary: summary, chapters: chapters)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(markdown, forType: .string)
-        lastNotice = "已复制 Markdown 总结到剪贴板"
+        showNotice("已复制 Markdown 总结到剪贴板", in: .summary)
     }
 
     func exportMarkdown(video: VideoItem?) {
@@ -635,38 +842,10 @@ final class AnalysisViewModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try markdown.write(to: url, atomically: true, encoding: .utf8)
-            lastNotice = "已导出：\(url.lastPathComponent)"
+            showNotice("已导出：\(url.lastPathComponent)", in: .summary)
         } catch {
-            lastError = "导出 Markdown 失败：\(error.localizedDescription)"
+            showError("导出 Markdown 失败：\(error.localizedDescription)", in: .summary)
         }
     }
 
-    private func startObservingJobEvents() {
-        guard let jobQueue else { return }
-        eventStreamTask = Task { [weak self] in
-            let stream = await jobQueue.makeEventStream()
-            for await event in stream {
-                guard let self else { return }
-                let terminal = event.status == .completed || event.status == .failed || event.status == .cancelled
-                for keyPath in [\.summaryJob, \.chaptersJob, \.chapterSummaryJob, \.qaJob] as [ReferenceWritableKeyPath<AnalysisViewModel, AnalysisJobRunState>] {
-                    if self[keyPath: keyPath].jobId == event.jobId {
-                        self[keyPath: keyPath].stageLabel = event.stageLabel
-                        self[keyPath: keyPath].progress = event.progress
-                        if terminal { self[keyPath: keyPath].isRunning = false }
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    private static func encodeJSON<T: Encodable>(_ value: T) -> String? {
-        (try? JSONEncoder().encode(value)).flatMap { String(data: $0, encoding: .utf8) }
-    }
-}
-
-private actor QAResultBox {
-    private var value: VideoQAExchange?
-    func set(_ value: VideoQAExchange) { self.value = value }
-    func get() -> VideoQAExchange? { value }
 }

@@ -490,4 +490,74 @@ struct DatabaseTests {
         #expect(badges[video.id]?.hasSummary == true)
         #expect(badges[video.id]?.chapters.map(\.title) == ["Preserved Chapter"])
     }
+
+    @Test("ReferenceMaterialRepository upserts, deduplicates by sourceLocation, deletes, and cascades on video delete; batch subtitle update preserves timestamps")
+    func referenceMaterialAndBatchSubtitleUpdates() async throws {
+        let db = try AppDatabase.inMemory()
+        let videoRepo = GRDBVideoRepository(database: db)
+        let subRepo = GRDBSubtitleRepository(database: db)
+        let refRepo = GRDBReferenceMaterialRepository(database: db)
+
+        let video = VideoItem(contentHash: "ref-hash", filePath: "/tmp/ref.mp4", title: "Ref Video")
+        try await videoRepo.upsert(video)
+
+        let first = ReferenceMaterial(
+            videoId: video.id,
+            kind: .markdown,
+            title: "Notes v1",
+            sourceLocation: "/tmp/notes.md",
+            extractedText: "Initial text"
+        )
+        try await refRepo.upsert(first)
+        #expect(try await refRepo.fetch(videoId: video.id).count == 1)
+
+        // Upserting another ReferenceMaterial with the same (videoId, sourceLocation) updates instead of duplicating.
+        let duplicateLocation = ReferenceMaterial(
+            videoId: video.id,
+            kind: .markdown,
+            title: "Notes v2",
+            sourceLocation: "/tmp/notes.md",
+            extractedText: "Updated text"
+        )
+        try await refRepo.upsert(duplicateLocation)
+
+        let webpage = ReferenceMaterial(
+            videoId: video.id,
+            kind: .webpage,
+            title: "Docs",
+            sourceLocation: "https://example.com/docs",
+            extractedText: "Web body"
+        )
+        try await refRepo.upsert(webpage)
+
+        let storedRefs = try await refRepo.fetch(videoId: video.id)
+        #expect(storedRefs.count == 2)
+        #expect(storedRefs.first { $0.sourceLocation == "/tmp/notes.md" }?.title == "Notes v2")
+        #expect(storedRefs.first { $0.sourceLocation == "/tmp/notes.md" }?.extractedText == "Updated text")
+
+        try await refRepo.delete(id: webpage.id)
+        #expect(try await refRepo.fetch(videoId: video.id).count == 1)
+
+        // Batch cue update edits only target cues and preserves timestamps.
+        let track = SubtitleTrack(videoId: video.id, sourceType: .aiASR, language: "en", label: "ASR", isActive: true)
+        let cues = [
+            SubtitleCue(trackId: track.id, seq: 1, startMs: 1_000, endMs: 2_000, text: "Helo world"),
+            SubtitleCue(trackId: track.id, seq: 2, startMs: 2_500, endMs: 4_000, text: "Keep unchanged")
+        ]
+        try await subRepo.saveTrack(track, cues: cues)
+        let persistedCues = try await subRepo.fetchCues(trackId: track.id)
+        let firstCueId = try #require(persistedCues[0].id)
+
+        try await subRepo.updateCuesText([(cueId: firstCueId, text: "Hello world")])
+        let reloadedCues = try await subRepo.fetchCues(trackId: track.id)
+        #expect(reloadedCues[0].text == "Hello world")
+        #expect(reloadedCues[0].isEdited == true)
+        #expect(reloadedCues[0].startMs == 1_000 && reloadedCues[0].endMs == 2_000)
+        #expect(reloadedCues[1].text == "Keep unchanged")
+        #expect(reloadedCues[1].isEdited == false)
+
+        // Cascade delete when parent video is deleted.
+        try await videoRepo.delete(id: video.id)
+        #expect(try await refRepo.fetch(videoId: video.id).isEmpty)
+    }
 }

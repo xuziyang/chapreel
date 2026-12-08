@@ -168,6 +168,7 @@ final class AppState {
         let vRepo = database.map { GRDBVideoRepository(database: $0) }
         let sRepo = database.map { GRDBSubtitleRepository(database: $0) }
         let aRepo = database.map { GRDBAnalysisRepository(database: $0) }
+        let rRepo = database.map { GRDBReferenceMaterialRepository(database: $0) }
         let jRepo = database.map { GRDBJobRepository(database: $0) }
         let fRepo = database.map { GRDBLibraryFolderRepository(database: $0) }
         let queue = jRepo.map { JobQueue(jobRepository: $0) }
@@ -187,7 +188,7 @@ final class AppState {
         self.playbackShortcuts = Self.loadPlaybackShortcuts(from: userDefaults)
         self.playerViewModel = PlayerViewModel(engine: LibMPVEngine(renderMode: .embedded), importService: importer, videoRepository: vRepo, analysisRepository: aRepo)
         self.subtitleViewModel = SubtitleViewModel(subtitleRepository: sRepo, jobQueue: queue)
-        self.analysisViewModel = AnalysisViewModel(analysisRepository: aRepo, jobQueue: queue)
+        self.analysisViewModel = AnalysisViewModel(analysisRepository: aRepo, referenceRepository: rRepo, subtitleRepository: sRepo)
         self.jobHUDViewModel = JobHUDViewModel(jobQueue: queue, jobRepository: jRepo)
 
         if userDefaults.object(forKey: Self.sidebarWidthDefaultsKey) != nil {
@@ -260,7 +261,7 @@ final class AppState {
 
     private func rebuildJobLookups() {
         var active: [UUID: AIJob] = [:]; var latestByVideo: [UUID: AIJob] = [:]
-        for job in jobHUDViewModel.jobs {
+        for job in jobHUDViewModel.jobs where job.jobType == .asr {
             if job.status == .running || (job.status == .queued && active[job.videoId] == nil) { active[job.videoId] = job }
             if let existing = latestByVideo[job.videoId], job.createdAt <= existing.createdAt { continue }
             latestByVideo[job.videoId] = job
@@ -268,7 +269,7 @@ final class AppState {
         var failed: [UUID: AIJob] = [:]
         for video in allVideos where active[video.id] == nil {
             if let live = latestByVideo[video.id], live.status == .failed { failed[video.id] = live }
-            else if let persisted = libraryBadges[video.id]?.latestFailedJob { failed[video.id] = persisted }
+            else if let persisted = libraryBadges[video.id]?.latestFailedJob, persisted.jobType == .asr { failed[video.id] = persisted }
         }
         activeJobByVideoId = active; failedJobByVideoId = failed
     }
@@ -331,6 +332,15 @@ final class AppState {
     func presentLibraryFolderPanel() {
         presentPanel(title: "选择媒体库文件夹", files: false, directories: true, multiple: true) { urls in
             for url in urls { await self.addLibraryFolder(url) }
+        }
+    }
+
+    func presentReferenceFilePanel(for video: VideoItem) {
+        var types: [UTType] = [.pdf, .plainText]
+        if let md = UTType(filenameExtension: "md") { types.append(md) }
+        if let markdown = UTType(filenameExtension: "markdown") { types.append(markdown) }
+        presentPanel(title: "选择参考资料（PDF / Markdown / 文本）", files: true, directories: false, multiple: true, types: types) { urls in
+            await self.analysisViewModel.importReferenceFiles(urls: urls, for: video)
         }
     }
 
@@ -519,18 +529,34 @@ final class AppState {
     }
 
     func startTranscription(for video: VideoItem, forceRegenerate: Bool = false) async {
-        guard let url = importService?.resolveURL(for: video) else { subtitleViewModel.lastError = "找不到视频文件：\(video.filePath)"; return }
+        guard let url = importService?.resolveURL(for: video) else { subtitleViewModel.showError("找不到视频文件：\(video.filePath)"); return }
         await subtitleViewModel.generateSubtitles(for: video, videoURL: url, forceRegenerate: forceRegenerate); await refreshLibraryBadge(for: video.id)
     }
 
     func startChaptersGeneration(for video: VideoItem) async {
+        if selectedVideo?.id != video.id {
+            await openVideo(video, inspectorTab: .chapters)
+            guard selectedVideo?.id == video.id else { return }
+        } else {
+            isRightInspectorVisible = true
+            selectedInspectorTab = .chapters
+        }
         guard let (cues, lang) = await loadSubtitlesPayload(for: video) else { return }
-        await analysisViewModel.requestChapterGeneration(for: video, cues: cues, language: lang); await refreshLibraryBadge(for: video.id)
+        await analysisViewModel.requestChapterGeneration(for: video, cues: cues, language: lang)
+        await refreshLibraryBadge(for: video.id)
     }
 
     func startSummaryGeneration(for video: VideoItem) async {
+        if selectedVideo?.id != video.id {
+            await openVideo(video, inspectorTab: .summary)
+            guard selectedVideo?.id == video.id else { return }
+        } else {
+            isRightInspectorVisible = true
+            selectedInspectorTab = .summary
+        }
         guard let (cues, lang) = await loadSubtitlesPayload(for: video) else { return }
-        await analysisViewModel.requestSummaryGeneration(for: video, cues: cues, language: lang); await refreshLibraryBadge(for: video.id)
+        await analysisViewModel.requestSummaryGeneration(for: video, cues: cues, language: lang)
+        await refreshLibraryBadge(for: video.id)
     }
 
     private func loadSubtitlesPayload(for video: VideoItem) async -> ([SubtitleCue], String)? {
@@ -544,15 +570,11 @@ final class AppState {
     }
 
     func retryJob(_ job: AIJob) async {
-        guard let video = try? await videoRepository?.fetch(id: job.videoId), !video.isRemoved else { return }
-        if job.jobType == .asr {
-            guard let url = importService?.resolveURL(for: video) else { return }
-            await subtitleViewModel.retryJob(job, video: video, videoURL: url)
-        } else if [.summarize, .chapters, .chapterSummary, .qa].contains(job.jobType) {
-            guard let (cues, lang) = await loadSubtitlesPayload(for: video) else { analysisViewModel.lastError = "没有可用字幕，无法重试 AI 任务。"; return }
-            let jobChapters = (try? await analysisRepository?.fetchChapters(videoId: video.id)) ?? []
-            await analysisViewModel.retryJob(job, video: video, cues: cues, chapters: jobChapters, language: lang)
-        }
+        guard job.jobType == .asr,
+              let video = try? await videoRepository?.fetch(id: job.videoId),
+              !video.isRemoved,
+              let url = importService?.resolveURL(for: video) else { return }
+        await subtitleViewModel.retryJob(job, video: video, videoURL: url)
         await refreshLibraryBadge(for: video.id)
     }
 
@@ -568,6 +590,7 @@ final class AppState {
 
     func openSettings(tab: AppSettingsTab? = nil) {
         if let tab { selectedSettingsTab = tab }
+        if !analysisViewModel.isTestingConnection { analysisViewModel.dismissConnectionTestMessage() }
         subtitleViewModel.refreshRuntimeStatus()
         Task { await analysisViewModel.refreshAPIKeyState() }
         subtitleViewModel.isSettingsSheetPresented = true
@@ -583,6 +606,7 @@ final class AppState {
     }
 
     func removeVideoFromLibrary(_ video: VideoItem) async {
+        analysisViewModel.cancelAll(for: video.id)
         if selectedVideo?.id == video.id {
             selectionGeneration += 1; selectedVideo = nil
             await playerViewModel.stop(); await subtitleViewModel.loadSubtitles(for: nil); await analysisViewModel.loadAnalysis(for: nil)
@@ -609,6 +633,8 @@ final class AppState {
         playerViewModel.onNativeSubtitleTrackSelected = { [weak self] id in if id != nil { self?.subtitleViewModel.isOverlaySubtitleEnabled = false } }
         playerViewModel.onVideoMetadataUpdated = { [weak self] updated in self?.syncVideoIntoLibrary(updated) }
         analysisViewModel.onChaptersChanged = { [weak self] ch in self?.playerViewModel.chapters = ch }
+        analysisViewModel.onAnalysisPersisted = { [weak self] vid in Task { await self?.refreshLibraryBadge(for: vid) } }
+        analysisViewModel.onSubtitlesCalibrated = { [weak self] vid in Task { await self?.subtitleViewModel.reloadActiveTrackCues(for: vid) } }
         jobHUDViewModel.onJobsChanged = { [weak self] in self?.rebuildJobLookups() }
         jobHUDViewModel.onJobTerminal = { [weak self] vid in Task { await self?.refreshLibraryBadge(for: vid) } }
     }

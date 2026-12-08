@@ -126,7 +126,7 @@ final class SubtitleViewModel {
             try await subtitleRepository.setActiveTrack(videoId: track.videoId, trackId: track.id)
             await reloadTracksAndCues(for: track.videoId, subtitleRepository: subtitleRepository)
         } catch {
-            lastError = "切换字幕轨道失败：\(error.localizedDescription)"
+            showError("切换字幕轨道失败：\(error.localizedDescription)")
         }
     }
 
@@ -150,7 +150,7 @@ final class SubtitleViewModel {
             cancelEditing()
             rebuildTimelineIndex(forceRefreshActiveCue: true)
         } catch {
-            lastError = "保存字幕修改失败：\(error.localizedDescription)"
+            showError("保存字幕修改失败：\(error.localizedDescription)")
         }
     }
 
@@ -171,7 +171,7 @@ final class SubtitleViewModel {
     }
 
     private func runASRJob(existingJob: AIJob?, video: VideoItem, videoURL: URL, forceRegenerate: Bool) async {
-        guard let subtitleRepository, let jobQueue else { lastError = "数据库或任务队列未初始化。"; return }
+        guard let subtitleRepository, let jobQueue else { showError("数据库或任务队列未初始化。"); return }
         guard existingJob != nil || !isTranscribing else { return }
         lastError = nil; dismissNotice(); refreshRuntimeStatus()
 
@@ -199,7 +199,7 @@ final class SubtitleViewModel {
             await awaitCompletion(of: job.id, for: video.id, subtitleRepository: subtitleRepository)
         } catch {
             resetProgressState()
-            lastError = "\(existingJob == nil ? "创建字幕任务" : "重试")失败：\(error.localizedDescription)"
+            showError("\(existingJob == nil ? "创建字幕任务" : "重试")失败：\(error.localizedDescription)")
         }
     }
 
@@ -224,7 +224,7 @@ final class SubtitleViewModel {
             try content.write(to: destinationURL, atomically: true, encoding: .utf8)
             showNotice("已导出字幕到 \(destinationURL.lastPathComponent)")
         } catch {
-            lastError = "导出字幕失败：\(error.localizedDescription)"
+            showError("导出字幕失败：\(error.localizedDescription)")
         }
     }
 
@@ -238,7 +238,7 @@ final class SubtitleViewModel {
 
     func clearModelCache() {
         do { try modelManager.clearModelCache(); refreshRuntimeStatus(); showNotice("已清理本地 Whisper 模型缓存。") }
-        catch { lastError = "清理缓存失败：\(error.localizedDescription)" }
+        catch { showError("清理缓存失败：\(error.localizedDescription)") }
     }
 
     private func reloadTracksAndCues(for videoId: UUID, subtitleRepository: any SubtitleRepository) async {
@@ -248,8 +248,13 @@ final class SubtitleViewModel {
             cues = if let activeTrack { try await subtitleRepository.fetchCues(trackId: activeTrack.id) } else { [] }
             rebuildTimelineIndex(forceRefreshActiveCue: true)
         } catch {
-            lastError = "加载字幕失败：\(error.localizedDescription)"
+            showError("加载字幕失败：\(error.localizedDescription)")
         }
+    }
+
+    func reloadActiveTrackCues(for videoId: UUID) async {
+        guard currentVideoId == videoId, let subtitleRepository else { return }
+        await reloadTracksAndCues(for: videoId, subtitleRepository: subtitleRepository)
     }
 
     private func rebuildTimelineIndex(forceRefreshActiveCue: Bool = false) {
@@ -274,7 +279,7 @@ final class SubtitleViewModel {
             await reloadTracksAndCues(for: videoId, subtitleRepository: subtitleRepository)
             if !cues.isEmpty { showNotice("AI 字幕就绪（共 \(cues.count) 条）") }
         case .cancelled: showNotice("已取消字幕生成任务")
-        case .failed: lastError = (try? await jobQueue.listJobs(videoId: videoId))?.first { $0.id == jobId }?.errorMessage ?? "AI 字幕生成失败"
+        case .failed: showError((try? await jobQueue.listJobs(videoId: videoId))?.first { $0.id == jobId }?.errorMessage ?? "AI 字幕生成失败")
         case .queued, .running: break
         }
     }
@@ -292,6 +297,13 @@ final class SubtitleViewModel {
         }
     }
 
+    func dismissError() { lastError = nil }
+
+    func showError(_ message: String) {
+        dismissNotice()
+        lastError = message
+    }
+
     func dismissNotice() {
         noticeDismissTask?.cancel()
         noticeDismissTask = nil
@@ -300,6 +312,7 @@ final class SubtitleViewModel {
 
     private func showNotice(_ message: String, autoDismissAfter duration: Duration = .seconds(3.5)) {
         noticeDismissTask?.cancel()
+        lastError = nil
         lastNotice = message
         noticeDismissTask = Task { [weak self] in
             try? await Task.sleep(for: duration)

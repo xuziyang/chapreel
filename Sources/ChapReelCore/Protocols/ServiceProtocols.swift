@@ -108,7 +108,15 @@ public protocol SubtitleRepository: Sendable {
     func setActiveTrack(videoId: UUID, trackId: UUID) async throws
     func fetchCues(trackId: UUID) async throws -> [SubtitleCue]
     func updateCueText(cueId: Int64, text: String) async throws
+    func updateCuesText(_ updates: [(cueId: Int64, text: String)]) async throws
     func deleteTrack(id: UUID) async throws
+}
+
+/// Persistence contract for reference materials attached to videos.
+public protocol ReferenceMaterialRepository: Sendable {
+    func upsert(_ material: ReferenceMaterial) async throws
+    func fetch(videoId: UUID) async throws -> [ReferenceMaterial]
+    func delete(id: UUID) async throws
 }
 
 /// Persistence contract for AI summaries and chapters.

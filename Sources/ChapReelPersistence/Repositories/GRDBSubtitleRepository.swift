@@ -133,6 +133,21 @@ public final class GRDBSubtitleRepository: SubtitleRepository, Sendable {
         }
     }
 
+    public func updateCuesText(_ updates: [(cueId: Int64, text: String)]) async throws {
+        guard !updates.isEmpty else { return }
+        try await database.dbWriter.write { db in
+            let stmt = try db.cachedStatement(sql: """
+                UPDATE subtitle_cues
+                SET text = ?,
+                    is_edited = 1
+                WHERE id = ?
+                """)
+            for update in updates {
+                try stmt.execute(arguments: [update.text, update.cueId])
+            }
+        }
+    }
+
     public func deleteTrack(id: UUID) async throws {
         try await database.dbWriter.write { db in
             _ = try SubtitleTrack.deleteOne(db, key: id.uuidString)

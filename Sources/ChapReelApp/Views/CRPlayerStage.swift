@@ -19,7 +19,12 @@ struct CRPlayerStage: View {
                 if appState.isFloatingMiniPlayer { miniPlayerOverlay }
                 if let error = playerVM.errorMessage {
                     stageBanner(icon: "exclamationmark.triangle.fill", tint: CRTheme.amber, message: error) {
-                        Button("返回") { Task { await appState.returnToLibrary() } }.buttonStyle(CRSecondaryButtonStyle(height: 24))
+                        HStack(spacing: 6) {
+                            Button("返回") { Task { await appState.returnToLibrary() } }.buttonStyle(CRSecondaryButtonStyle(height: 24))
+                            Button { playerVM.dismissErrorMessage() } label: {
+                                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(CRTheme.textSecondary)
+                            }.buttonStyle(.plain).accessibilityLabel("关闭错误提示").help("关闭错误提示")
+                        }
                     }
                 } else if let status = playerVM.statusMessage {
                     stageBanner(icon: "checkmark.circle.fill", tint: CRTheme.green, message: status) {

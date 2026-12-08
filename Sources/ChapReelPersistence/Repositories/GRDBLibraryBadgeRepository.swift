@@ -65,7 +65,7 @@ public final class GRDBLibraryBadgeRepository: Sendable {
 
             let jobs = try AIJobRecord.fetchAll(
                 db,
-                sql: "SELECT j.* FROM ai_jobs j INNER JOIN videos v ON v.id = j.video_id WHERE v.is_removed = 0 ORDER BY j.created_at DESC"
+                sql: "SELECT j.* FROM ai_jobs j INNER JOIN videos v ON v.id = j.video_id WHERE v.is_removed = 0 AND j.job_type = 'asr' ORDER BY j.created_at DESC"
             )
             var resolvedByVideo: [UUID: Set<AIJobType>] = [:]
             for record in jobs {
@@ -97,7 +97,7 @@ public final class GRDBLibraryBadgeRepository: Sendable {
                 .order(Column("start_ms").asc, Column("seq").asc)
                 .fetchAll(db)
             let jobs = try AIJobRecord
-                .filter(Column("video_id") == idStr)
+                .filter(Column("video_id") == idStr && Column("job_type") == AIJobType.asr.rawValue)
                 .order(Column("created_at").desc)
                 .fetchAll(db)
 

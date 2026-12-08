@@ -187,7 +187,7 @@ struct CRVideoAIStatusLine: View {
                 Text("\(CRJobLabels.title(for: activeJob.jobType)) · \(Int((activeJob.progress * 100).rounded()))%").font(CRFont.meta).foregroundStyle(CRTheme.accentText).lineLimit(1)
             }
         } else if failedJob != nil {
-            HStack(spacing: 4) { Image(systemName: "exclamationmark.triangle").font(.system(size: 10.5, weight: .medium)); Text("AI 任务失败").font(CRFont.meta).lineLimit(1) }.foregroundStyle(CRTheme.red)
+            HStack(spacing: 4) { Image(systemName: "exclamationmark.triangle").font(.system(size: 10.5, weight: .medium)); Text("转录字幕失败").font(CRFont.meta).lineLimit(1) }.foregroundStyle(CRTheme.red)
         } else if let badge, badge.hasSubtitles || badge.chapterCount > 0 || badge.hasSummary {
             let items: [(String, String)] = (badge.hasSubtitles ? [(CRMediaIcon.subtitles, "字幕")] : [])
                 + (badge.chapterCount > 0 ? [(CRMediaIcon.chapters, "\(badge.chapterCount) 章节")] : [])
@@ -210,12 +210,12 @@ struct CRVideoContextMenu: View {
         Button { Task { await appState.toggleFavorite(video) } } label: { Label(video.isFavorite ? "取消收藏" : "收藏", systemImage: video.isFavorite ? "star.slash" : "star") }
         Divider()
         if badge?.hasSubtitles == true { Button { Task { await appState.openVideo(video, inspectorTab: .subtitles) } } label: { Label("查看字幕", systemImage: CRMediaIcon.subtitles) } }
-        else { Button { Task { await appState.startTranscription(for: video) } } label: { Label("生成 AI 字幕", systemImage: CRMediaIcon.subtitles) } }
+        else { Button { Task { await appState.startTranscription(for: video) } } label: { Label("转录字幕", systemImage: CRMediaIcon.subtitles) } }
         if let count = badge?.chapterCount, count > 0 { Button { Task { await appState.openVideo(video, inspectorTab: .chapters) } } label: { Label("查看章节 (\(count))", systemImage: CRMediaIcon.chapters) } }
         else if badge?.hasSubtitles == true { Button { Task { await appState.startChaptersGeneration(for: video) } } label: { Label("生成智能章节", systemImage: CRMediaIcon.chapters) } }
         if badge?.hasSummary == true { Button { Task { await appState.openVideo(video, inspectorTab: .summary) } } label: { Label("查看内容总结", systemImage: CRMediaIcon.summary) } }
         else if badge?.hasSubtitles == true { Button { Task { await appState.startSummaryGeneration(for: video) } } label: { Label("生成内容总结", systemImage: CRMediaIcon.summary) } }
-        if let failedJob = appState.failedJobByVideoId[video.id] { Button { Task { await appState.retryJob(failedJob) } } label: { Label("重试失败的 AI 任务", systemImage: "arrow.clockwise") } }
+        if let failedJob = appState.failedJobByVideoId[video.id] { Button { Task { await appState.retryJob(failedJob) } } label: { Label("重试转录字幕任务", systemImage: "arrow.clockwise") } }
         Divider()
         Button { appState.revealInFinder(video) } label: { Label("在 Finder 中显示", systemImage: "folder") }
         CRRemoveVideoButton(appState: appState, video: video)
