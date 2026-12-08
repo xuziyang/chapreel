@@ -72,9 +72,10 @@ public final class AnthropicProvider: LLMProvider, Sendable {
         urlRequest.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         urlRequest.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
 
+        let resolvedMaxTokens = [request.maxTokens, configuration.maxTokens].compactMap { $0 }.first(where: { $0 > 0 }) ?? 4096
         let payload = AnthropicRequestPayload(
             model: request.model.isEmpty ? configuration.modelName : request.model,
-            max_tokens: request.maxTokens ?? configuration.maxTokens ?? 4096,
+            max_tokens: resolvedMaxTokens,
             temperature: request.temperature,
             system: request.systemPrompt,
             messages: [AnthropicMessage(role: "user", content: request.userPrompt)],

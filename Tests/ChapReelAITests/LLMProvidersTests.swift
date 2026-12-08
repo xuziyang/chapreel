@@ -191,6 +191,134 @@ struct LLMProvidersTests {
         #expect(result == "OK")
     }
 
+    @Test("OpenAICompatibleProvider reports reasoningBudgetExhausted when reasoning consumes the token budget")
+    func openAIReasoningBudgetExhausted() async throws {
+        let transport = MockHTTPTransport()
+        // Reasoning models return null content with finish_reason "length" when max_tokens is spent on reasoning.
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: [
+                "choices": [
+                    ["message": ["role": "assistant"], "finish_reason": "length"]
+                ],
+                "usage": ["completion_tokens": 16, "completion_tokens_details": ["reasoning_tokens": 16]]
+            ]
+        )
+
+        let provider = OpenAICompatibleProvider(
+            configuration: .ollamaDefault,
+            apiKey: nil,
+            transport: transport
+        )
+        await #expect(throws: LLMError.reasoningBudgetExhausted) {
+            _ = try await provider.complete(LLMRequest(userPrompt: "ping", model: "reasoning-model"))
+        }
+    }
+
+    @Test("OpenAICompatibleProvider reports reasoningBudgetExhausted even when reasoning_content is present on length finish")
+    func openAIReasoningBudgetExhaustedWithReasoningContent() async throws {
+        let transport = MockHTTPTransport()
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: [
+                "choices": [
+                    [
+                        "message": [
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Let me think step by step..."
+                        ],
+                        "finish_reason": "length"
+                    ]
+                ]
+            ]
+        )
+
+        let provider = OpenAICompatibleProvider(
+            configuration: .ollamaDefault,
+            apiKey: nil,
+            transport: transport
+        )
+        await #expect(throws: LLMError.reasoningBudgetExhausted) {
+            _ = try await provider.complete(LLMRequest(userPrompt: "ping", model: "reasoning-model"))
+        }
+    }
+
+    @Test("messageIndicatesBudgetExhaustion recognizes gateway budget-exhaustion messages and rejects lookalikes")
+    func budgetExhaustionHeuristic() {
+        // Real-world OpenCode Go gateway message: HTTP 502 plain text reporting a reasoning model
+        // that spent the whole max_tokens budget on hidden reasoning.
+        #expect(LLMError.messageIndicatesBudgetExhaustion(
+            "OpenCode Go: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning (the request's limit was 4096 tokens: raise max_tokens in the agent, or ask for less reasoning)"
+        ))
+        #expect(LLMError.messageIndicatesBudgetExhaustion(
+            "The model's reasoning consumed the entire MAX_TOKENS budget before emitting content."
+        ))
+
+        // Lookalikes that must NOT be classified as budget exhaustion.
+        #expect(!LLMError.messageIndicatesBudgetExhaustion("Rate limit exceeded: too many tokens per minute"))
+        #expect(!LLMError.messageIndicatesBudgetExhaustion("max_tokens is too large: 4096 exceeds the model limit of 2048"))
+        #expect(!LLMError.messageIndicatesBudgetExhaustion("This model's maximum context length is 8192 tokens, however you requested 10000"))
+        #expect(!LLMError.messageIndicatesBudgetExhaustion("Internal server error"))
+        #expect(!LLMError.messageIndicatesBudgetExhaustion(""))
+    }
+
+    @Test("OpenAICompatibleProvider passes reasoning_effort through and omits it when unset")
+    func openAIReasoningEffortPassThrough() async throws {
+        let transport = MockHTTPTransport()
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: ["choices": [["message": ["content": "{\"ok\":true}"]]]]
+        )
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: ["choices": [["message": ["content": "{\"ok\":true}"]]]]
+        )
+
+        var configured = LLMConfiguration.ollamaDefault
+        configured.reasoningEffort = " low "
+        let withEffort = OpenAICompatibleProvider(configuration: configured, apiKey: nil, transport: transport)
+        _ = try await withEffort.complete(LLMRequest(userPrompt: "ping", model: "m"))
+
+        let withoutEffort = OpenAICompatibleProvider(configuration: .ollamaDefault, apiKey: nil, transport: transport)
+        _ = try await withoutEffort.complete(LLMRequest(userPrompt: "ping", model: "m"))
+
+        let recorded = await transport.requests
+        #expect(recorded.count == 2)
+        #expect(recorded[0].bodyString?.contains("\"reasoning_effort\":\"low\"") == true)
+        #expect(recorded[1].bodyString?.contains("reasoning_effort") == false)
+    }
+
+    @Test("Providers omit whitespace reasoning_effort and sanitize non-positive maxTokens")
+    func providersSanitizeReasoningEffortAndMaxTokens() async throws {
+        let transport = MockHTTPTransport()
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: ["choices": [["message": ["content": "OK"]]]]
+        )
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: ["content": [["type": "text", "text": "OK"]]]
+        )
+
+        var openAIConfig = LLMConfiguration.ollamaDefault
+        openAIConfig.reasoningEffort = "   "
+        openAIConfig.maxTokens = 0
+        let openAI = OpenAICompatibleProvider(configuration: openAIConfig, apiKey: nil, transport: transport)
+        _ = try await openAI.complete(LLMRequest(userPrompt: "ping", model: "m", maxTokens: 0))
+
+        var anthropicConfig = LLMConfiguration.anthropicDefault
+        anthropicConfig.maxTokens = 0
+        let anthropic = AnthropicProvider(configuration: anthropicConfig, apiKey: "sk-ant-test", transport: transport)
+        _ = try await anthropic.complete(LLMRequest(userPrompt: "ping", model: "claude", maxTokens: -10))
+
+        let recorded = await transport.requests
+        #expect(recorded.count == 2)
+        #expect(recorded[0].bodyString?.contains("reasoning_effort") == false)
+        #expect(recorded[0].bodyString?.contains("max_tokens") == false)
+        #expect(recorded[1].bodyString?.contains("\"max_tokens\":4096") == true)
+    }
+
     @Test("AnthropicProvider sends required headers and joins text content blocks")
     func anthropicCompletionAndFactory() async throws {
         let transport = MockHTTPTransport()

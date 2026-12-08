@@ -166,6 +166,11 @@
 - `LLMProviderFactory` 按端点类型注入空闲超时（`HTTPProviderSupport.defaultTimeoutInterval`）：本地推理 600 秒、云端 300 秒（此前所有请求统一 120 秒），避免大上下文单次划章/总结在非流式静默期触发 `URLError.timedOut`；Provider 的 `timeoutInterval` 参数化不变，测试断言工厂产出的请求携带端点匹配的超时值。
 - 进度条悬停/拖动预览显示对应时间点的画面（`PlayerViewModel.requestHoverFramePreview`）：基于 `AVAssetImageGenerator` 的小尺寸内存取帧（320×180、±1s 容差命中最近关键帧），10 秒粒度分桶缓存（上限 48 帧后整清）、80ms 防抖 + 单飞行中任务取消，指针移出或换桶即作废旧请求；预览卡片为 148×83 画面 + 时间戳/章节标题，取帧完成前显示占位图。
 
+### 第二阶段（进行中）：推理模型支持、`max_tokens` 可配置与可诊断错误
+- 修复推理模型隐藏思考耗尽 `max_tokens` 预算导致的失败：同时覆盖「HTTP 200 + 空 `content`（含仅返回截断 `reasoning_content`）+ `finish_reason: "length"`」与「网关 5xx 纯文本报预算耗尽（如 OpenCode Go 返回 HTTP 502）」两类场景，分别在 `OpenAICompatibleProvider` 与 `VideoAnalysisPipeline.completeJSON`（`status >= 500` 配合 `LLMError.messageIndicatesBudgetExhaustion` 启发式，HTTP 429 仍走退避重试）映射为 `LLMError.reasoningBudgetExhausted` 并按当前预算倍增重试；`VideoAnalysisPipeline` 接收 `defaultMaxTokens`（由 `AnalysisViewModel` 透传 `config.maxTokens`），避免重试时从用户配置的高预算倒退回 `8192`。
+- `LLMConfiguration` 新增可选 `reasoningEffort` 字段（additive Codable，旧配置解码为 `nil`），经 OpenAI 兼容端点透传 `reasoning_effort`（空白字符串自动省略）；设置页「AI 大模型」新增 `max_tokens` 输入（默认 4096，非正数自动清洗并在 Provider 发送时过滤）与风格统一的 `CRSegmentedControl`「推理强度」选择（默认/关闭/低/中/高，Anthropic 隐藏），「测试连接」同步尊重用户配置的 `maxTokens`（未设时回退 512）。
+- 新增 Provider 预算耗尽（含带截断 `reasoning_content`）、`reasoning_effort`/非正 `max_tokens` 清洗、旧配置 Codable 兼容、启发式正/负样本、高 `defaultMaxTokens` 升级与 429 不误判及 502 预算耗尽重试等单测。
+
 ---
 
 ## 二、未完成事项

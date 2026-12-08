@@ -10,13 +10,18 @@ private actor StubLLMProvider: LLMProvider {
 
     private(set) var receivedRequests: [LLMRequest] = []
     private var responses: [String]
+    private var pendingErrors: [Error] = []
 
-    init(responses: [String]) {
+    init(responses: [String], errors: [Error] = []) {
         self.responses = responses
+        self.pendingErrors = errors
     }
 
     func complete(_ request: LLMRequest) async throws -> String {
         receivedRequests.append(request)
+        if !pendingErrors.isEmpty {
+            throw pendingErrors.removeFirst()
+        }
         guard !responses.isEmpty else {
             throw LLMError.invalidResponse
         }
@@ -228,6 +233,93 @@ struct VideoAnalysisPipelineTests {
         let malformed = #"{"chapters": [{"title": "Introduction", "cue_seq": 1"#
         let valid = #"{"chapters": [{"title": "Introduction", "cue_seq": 1}]}"#
         let provider = StubLLMProvider(responses: [malformed, valid])
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "stub-model"
+        )
+
+        let chapters = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        #expect(chapters.count == 1)
+
+        let requests = await provider.receivedRequests
+        #expect(requests.count == 2)
+        #expect(requests[0].maxTokens == nil)
+        #expect(requests[1].maxTokens == 8192)
+    }
+
+    @Test("Chapter generation escalates above defaultMaxTokens instead of shrinking on retry")
+    func chaptersEscalateAboveDefaultMaxTokens() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 6, durationMs: 120_000)
+
+        let valid = #"{"chapters": [{"title": "Introduction", "cue_seq": 1}]}"#
+        let provider = StubLLMProvider(
+            responses: [valid],
+            errors: [LLMError.reasoningBudgetExhausted]
+        )
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "stub-model",
+            defaultMaxTokens: 16_384
+        )
+
+        let chapters = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        #expect(chapters.count == 1)
+
+        let requests = await provider.receivedRequests
+        #expect(requests.count == 2)
+        #expect(requests[0].maxTokens == nil)
+        #expect(requests[1].maxTokens == 32_768)
+    }
+
+    @Test("HTTP 429 rate-limit mentioning reasoning and tokens stays on backoff retry without escalating maxTokens")
+    func http429DoesNotMisclassifyAsBudgetExhaustion() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 6, durationMs: 120_000)
+
+        let rateLimitMsg = "Rate limit exceeded for reasoning model: 40000 tokens per minute"
+        let provider = StubLLMProvider(
+            responses: [],
+            errors: [
+                LLMError.httpError(statusCode: 429, message: rateLimitMsg),
+                LLMError.httpError(statusCode: 429, message: rateLimitMsg),
+                LLMError.httpError(statusCode: 429, message: rateLimitMsg)
+            ]
+        )
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "stub-model"
+        )
+
+        await #expect(throws: LLMError.httpError(statusCode: 429, message: rateLimitMsg)) {
+            _ = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        }
+
+        let requests = await provider.receivedRequests
+        #expect(requests.count == 3)
+        #expect(requests.allSatisfy { $0.maxTokens == nil })
+    }
+
+    @Test("Chapter generation escalates maxTokens when a gateway reports budget exhaustion as HTTP 502")
+    func chaptersEscalateBudgetOnGatewayReportedExhaustion() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 6, durationMs: 120_000)
+
+        // OpenCode Go reports a reasoning model that spent the whole max_tokens budget on hidden
+        // reasoning as HTTP 502 plain text (not finish_reason="length"), so the retry loop must
+        // recognize the message and retry with a doubled budget instead of repeating the same one.
+        let gatewayMessage = "OpenCode Go: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning (the request's limit was 4096 tokens: raise max_tokens in the agent, or ask for less reasoning)"
+        let valid = #"{"chapters": [{"title": "Introduction", "cue_seq": 1}]}"#
+        let provider = StubLLMProvider(
+            responses: [valid],
+            errors: [LLMError.httpError(statusCode: 502, message: gatewayMessage)]
+        )
         let pipeline = VideoAnalysisPipeline(
             provider: provider,
             analysisRepository: analysisRepo,

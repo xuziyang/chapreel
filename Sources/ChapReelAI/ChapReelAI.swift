@@ -25,9 +25,12 @@ public struct LLMConfiguration: Codable, Equatable, Sendable {
     public var kind: LLMProviderKind; public var baseURL: URL; public var modelName: String; public var maxTokens: Int?
     /// Model context window in tokens. When set, chapter chunking scales up so most videos fit a single LLM call.
     public var contextWindowTokens: Int?
+    /// OpenAI-compatible `reasoning_effort` pass-through ("none"/"low"/"medium"/"high"). `nil` lets the endpoint use its default.
+    /// Reasoning models can otherwise spend the entire `max_tokens` budget on hidden reasoning and return no content.
+    public var reasoningEffort: String?
 
-    public init(kind: LLMProviderKind, baseURL: URL, modelName: String, maxTokens: Int? = 4096, contextWindowTokens: Int? = nil) {
-        self.kind = kind; self.baseURL = baseURL; self.modelName = modelName; self.maxTokens = maxTokens; self.contextWindowTokens = contextWindowTokens
+    public init(kind: LLMProviderKind, baseURL: URL, modelName: String, maxTokens: Int? = 4096, contextWindowTokens: Int? = nil, reasoningEffort: String? = nil) {
+        self.kind = kind; self.baseURL = baseURL; self.modelName = modelName; self.maxTokens = maxTokens; self.contextWindowTokens = contextWindowTokens; self.reasoningEffort = reasoningEffort
     }
 
     public static let ollamaDefault = LLMConfiguration(kind: .ollama, baseURL: LLMProviderKind.ollama.defaultBaseURL, modelName: LLMProviderKind.ollama.defaultModelName)
@@ -53,6 +56,19 @@ public struct LLMConfiguration: Codable, Equatable, Sendable {
 public enum LLMError: Error, LocalizedError, Equatable, Sendable {
     case missingAPIKey(String), invalidBaseURL(String), invalidResponse, httpError(statusCode: Int, message: String)
     case decodingFailed(String), emptyTranscript, noChapters, emptyQuestion, privacyConsentRequired
+    case reasoningBudgetExhausted
+
+    /// Heuristic detecting gateways (e.g. OpenCode Go) that report a reasoning model spending the
+    /// whole `max_tokens` budget on hidden reasoning via an HTTP error with a plain-text message
+    /// ("an empty reply … the whole output spent on reasoning … raise max_tokens") instead of a
+    /// 200 response with `finish_reason = "length"`. Callers use it to escalate the budget on retry.
+    public static func messageIndicatesBudgetExhaustion(_ message: String) -> Bool {
+        let m = message.lowercased()
+        let mentionsTokenBudget = m.contains("max_tokens") || m.contains("max tokens")
+            || (m.contains("limit") && m.contains("token"))
+        guard mentionsTokenBudget else { return false }
+        return m.contains("reasoning") || m.contains("thought") || m.contains("empty") || m.contains("nothing")
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -65,6 +81,7 @@ public enum LLMError: Error, LocalizedError, Equatable, Sendable {
         case .noChapters: "No chapters are available to summarize."
         case .emptyQuestion: "Question text is empty."
         case .privacyConsentRequired: "Explicit confirmation is required before sending subtitle text to a cloud LLM endpoint."
+        case .reasoningBudgetExhausted: "The model spent the entire max_tokens budget on reasoning before producing any content. Increase max_tokens or set a lower reasoning effort (or turn it off) in Settings > AI Model."
         }
     }
 }

@@ -10,6 +10,7 @@ public actor VideoAnalysisPipeline {
     private let chapterMaxCharactersPerChunk: Int
     private let referenceMaxCharacters: Int
     private let maxConcurrentRequests: Int
+    private let defaultMaxTokens: Int?
 
     public init(
         provider: any LLMProvider,
@@ -18,7 +19,8 @@ public actor VideoAnalysisPipeline {
         maxCharactersPerChunk: Int = 12_000,
         chapterMaxCharactersPerChunk: Int? = nil,
         referenceMaxCharacters: Int = 6_000,
-        maxConcurrentRequests: Int = 1
+        maxConcurrentRequests: Int = 1,
+        defaultMaxTokens: Int? = nil
     ) {
         self.provider = provider
         self.analysisRepository = analysisRepository
@@ -27,6 +29,7 @@ public actor VideoAnalysisPipeline {
         self.chapterMaxCharactersPerChunk = chapterMaxCharactersPerChunk ?? maxCharactersPerChunk
         self.referenceMaxCharacters = max(0, referenceMaxCharacters)
         self.maxConcurrentRequests = max(1, maxConcurrentRequests)
+        self.defaultMaxTokens = defaultMaxTokens.flatMap { $0 > 0 ? $0 : nil }
     }
 
     public static func defaultChapterChunkCharacters(isLocalEndpoint: Bool) -> Int {
@@ -442,13 +445,31 @@ public actor VideoAnalysisPipeline {
             } catch let error as LLMError {
                 lastError = error
                 switch error {
-                case .decodingFailed, .invalidResponse:
-                    let nextBudget = max((budget ?? 4096) * 2, 8192)
-                    AppLog.ai.warning("LLM JSON attempt \(attempt + 1)/3 failed (\(AppLog.truncate(error.localizedDescription))); nextMaxTokens=\(nextBudget)")
-                    budget = nextBudget
-                case .httpError(let status, _) where status == 429 || status >= 500:
-                    AppLog.ai.warning("LLM transient HTTP \(status) on attempt \(attempt + 1)/3")
-                    if attempt < 2 { try await Task.sleep(for: .milliseconds(attempt == 0 ? 250 : 750)) }
+                case .decodingFailed, .invalidResponse, .reasoningBudgetExhausted:
+                    let nextBudget = Self.nextEscalatedBudget(from: budget, defaultMaxTokens: defaultMaxTokens)
+                    if attempt < 2 {
+                        AppLog.ai.warning("LLM JSON attempt \(attempt + 1)/3 failed (\(AppLog.truncate(error.localizedDescription))); nextMaxTokens=\(nextBudget)")
+                        budget = nextBudget
+                    } else {
+                        AppLog.ai.warning("LLM JSON attempt \(attempt + 1)/3 failed (\(AppLog.truncate(error.localizedDescription)))")
+                    }
+                case .httpError(let status, let msg) where status == 429 || status >= 500:
+                    // Some gateways (e.g. OpenCode Go) report a reasoning model that burned the whole
+                    // max_tokens budget as a 5xx plain-text error instead of finish_reason="length";
+                    // retrying at the same budget would fail identically, so escalate like below.
+                    if status >= 500 && LLMError.messageIndicatesBudgetExhaustion(msg) {
+                        lastError = LLMError.reasoningBudgetExhausted
+                        let nextBudget = Self.nextEscalatedBudget(from: budget, defaultMaxTokens: defaultMaxTokens)
+                        if attempt < 2 {
+                            AppLog.ai.warning("LLM JSON attempt \(attempt + 1)/3: server reported reasoning budget exhausted (HTTP \(status)); nextMaxTokens=\(nextBudget)")
+                            budget = nextBudget
+                        } else {
+                            AppLog.ai.warning("LLM JSON attempt \(attempt + 1)/3: server reported reasoning budget exhausted (HTTP \(status))")
+                        }
+                    } else {
+                        AppLog.ai.warning("LLM transient HTTP \(status) on attempt \(attempt + 1)/3")
+                        if attempt < 2 { try await Task.sleep(for: .milliseconds(attempt == 0 ? 250 : 750)) }
+                    }
                 default:
                     AppLog.ai.error("LLM request failed without retry: \(AppLog.truncate(error.localizedDescription))")
                     throw error
@@ -457,6 +478,12 @@ public actor VideoAnalysisPipeline {
         }
         AppLog.ai.error("LLM JSON completion exhausted 3 attempts: \(AppLog.truncate(lastError.localizedDescription))")
         throw lastError
+    }
+
+    private nonisolated static func nextEscalatedBudget(from currentBudget: Int?, defaultMaxTokens: Int?) -> Int {
+        let current = currentBudget ?? defaultMaxTokens ?? 4096
+        let doubled = current <= 32_768 ? current * 2 : max(65_536, current)
+        return max(doubled, 8192)
     }
 
     private nonisolated static func mapConcurrently<Input: Sendable, Output: Sendable>(

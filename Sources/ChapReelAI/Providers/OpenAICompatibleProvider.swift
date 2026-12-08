@@ -34,12 +34,21 @@ public final class OpenAICompatibleProvider: LLMProvider, Sendable {
             errorFallback: "Unknown server error",
             includeBodyOnDecodeError: true
         )
-        guard let text = decoded.choices.first?.message.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty
-        else {
+        guard let choice = decoded.choices.first else {
             throw LLMError.invalidResponse
         }
-        return text
+        if let text = choice.message.primaryContent {
+            return text
+        }
+        // Reasoning models can exhaust max_tokens on hidden reasoning and return empty content with finish_reason "length"
+        // (sometimes accompanied by truncated reasoning_content).
+        if choice.finishReason == "length" {
+            throw LLMError.reasoningBudgetExhausted
+        }
+        if let reasoning = choice.message.fallbackReasoningContent {
+            return reasoning
+        }
+        throw LLMError.invalidResponse
     }
 
     public func streamComplete(_ request: LLMRequest) -> AsyncThrowingStream<String, Error> {
@@ -80,13 +89,17 @@ public final class OpenAICompatibleProvider: LLMProvider, Sendable {
         }
         messages.append(ChatMessage(role: "user", content: request.userPrompt))
 
+        let resolvedMaxTokens = [request.maxTokens, configuration.maxTokens].compactMap { $0 }.first(where: { $0 > 0 })
         let payload = ChatCompletionPayload(
             model: request.model.isEmpty ? configuration.modelName : request.model,
             messages: messages,
             temperature: request.temperature,
-            max_tokens: request.maxTokens ?? configuration.maxTokens,
+            max_tokens: resolvedMaxTokens,
             stream: stream ? true : nil,
-            response_format: request.responseJSONObject ? ResponseFormat(type: "json_object") : nil
+            response_format: request.responseJSONObject ? ResponseFormat(type: "json_object") : nil,
+            reasoning_effort: configuration.reasoningEffort
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : $0 }
         )
         urlRequest.httpBody = try JSONEncoder().encode(payload)
         return urlRequest
@@ -100,6 +113,7 @@ private struct ChatCompletionPayload: Encodable {
     let max_tokens: Int?
     let stream: Bool?
     let response_format: ResponseFormat?
+    let reasoning_effort: String?
 }
 
 private struct ChatMessage: Encodable { let role: String; let content: String }
@@ -112,17 +126,24 @@ private struct ChatCompletionResponse: Decodable {
             let reasoningContent: String?
             enum CodingKeys: String, CodingKey { case content; case reasoningContent = "reasoning_content" }
 
-            var textContent: String? {
+            var primaryContent: String? {
                 let text: String? = switch content {
                 case .string(let s): s
                 case .parts(let parts): parts.compactMap(\.text).joined()
                 case .none: nil
                 }
-                if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-                return reasoningContent
+                let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (trimmed?.isEmpty == false) ? trimmed : nil
+            }
+
+            var fallbackReasoningContent: String? {
+                let trimmed = reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (trimmed?.isEmpty == false) ? trimmed : nil
             }
         }
         let message: Message
+        let finishReason: String?
+        enum CodingKeys: String, CodingKey { case message; case finishReason = "finish_reason" }
     }
 
     enum MessageContent: Decodable {

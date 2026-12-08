@@ -148,6 +148,34 @@ struct CRSettingsSheet: View {
                         set: { analysisVM.llmConfig.contextWindowTokens = Int($0.filter(\.isNumber)) }
                     )
                 )
+                formRow(
+                    "max_tokens",
+                    placeholder: "留空用服务端默认（预设 4096）；推理模型建议 ≥ 16384",
+                    text: Binding(
+                        get: { analysisVM.llmConfig.maxTokens.map(String.init) ?? "" },
+                        set: { analysisVM.llmConfig.maxTokens = Int($0.filter(\.isNumber)).flatMap { $0 > 0 ? $0 : nil } }
+                    )
+                ).help("单次 LLM 回复的 token 上限。推理模型（reasoning）会把思考也算进这个预算——若日志反复出现 “reasoning budget exhausted”，请调大此值，或将推理强度设为“关闭”或“低”。")
+                if analysisVM.llmConfig.kind != .anthropic {
+                    let effortOptions: [CRTabOption<String>] = [
+                        CRTabOption(value: "", title: "默认"),
+                        CRTabOption(value: "none", title: "关闭"),
+                        CRTabOption(value: "low", title: "低"),
+                        CRTabOption(value: "medium", title: "中"),
+                        CRTabOption(value: "high", title: "高")
+                    ]
+                    HStack(spacing: 8) {
+                        Text("推理强度").font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary).frame(width: 72, alignment: .leading)
+                        CRSegmentedControl(
+                            options: effortOptions,
+                            selection: Binding(
+                                get: { analysisVM.llmConfig.reasoningEffort ?? "" },
+                                set: { analysisVM.llmConfig.reasoningEffort = $0.isEmpty ? nil : $0 }
+                            ),
+                            height: 26
+                        ).frame(width: 260).accessibilityElement(children: .contain).accessibilityLabel("推理强度")
+                    }.help("推理模型会在隐藏思考上消耗 token 预算。分章等 JSON 任务建议设为“关闭”或“低”，否则模型可能在输出内容前耗尽 max_tokens 预算。")
+                }
                 HStack(spacing: 8) {
                     Text("API Key").font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary).frame(width: 72, alignment: .leading)
                     SecureField("保存在本地受限权限文件中（本地模型可留空）", text: $analysisVM.apiKeyInput).textFieldStyle(.plain).font(CRFont.bodySmall).padding(.horizontal, 8).padding(.vertical, 6).crSurface(fill: CRTheme.inset, radius: 5)

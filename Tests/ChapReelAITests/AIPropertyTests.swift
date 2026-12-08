@@ -58,6 +58,22 @@ struct AIPropertyTests {
         }
     }
 
+    @Test("INV-AI-01b: LLMConfiguration decodes legacy JSON without reasoningEffort and round-trips when set")
+    func llmConfigurationCodableEvolution() throws {
+        // JSON persisted before the reasoningEffort field existed must decode with reasoningEffort == nil.
+        let legacyJSON = Data("""
+        {"kind":"openai_compatible","baseURL":"http://127.0.0.1:11434/v1","modelName":"reasoning-model","maxTokens":4096,"contextWindowTokens":1000000}
+        """.utf8)
+        let legacy = try JSONDecoder().decode(LLMConfiguration.self, from: legacyJSON)
+        #expect(legacy.reasoningEffort == nil)
+        #expect(legacy.modelName == "reasoning-model")
+
+        var configured = legacy
+        configured.reasoningEffort = "low"
+        let roundTrip = try JSONDecoder().decode(LLMConfiguration.self, from: JSONEncoder().encode(configured))
+        #expect(roundTrip.reasoningEffort == "low")
+    }
+
     @Test("INV-AI-02/04: LLMJSONExtractor handles think blocks, nested ``` inside strings, >200 citations, and FlexibleInt64 bounds")
     func jsonExtractorAndFlexibleIntProperties() throws {
         // Closed + unclosed think blocks & internal code fences inside JSON strings

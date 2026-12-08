@@ -308,6 +308,7 @@ final class AnalysisViewModel {
         llmConfig.baseURL = parsed
         llmConfig.modelName = trimmedModel
         llmConfig.contextWindowTokens = llmConfig.contextWindowTokens.flatMap { $0 > 0 ? $0 : nil }
+        llmConfig.maxTokens = llmConfig.maxTokens.flatMap { $0 > 0 ? $0 : nil }
         if let encoded = try? JSONEncoder().encode(llmConfig) { userDefaults.set(encoded, forKey: Self.configDefaultsKey) }
 
         let account = FileSecretStore.accountName(for: llmConfig.kind)
@@ -340,7 +341,7 @@ final class AnalysisViewModel {
             let provider = try await LLMProviderFactory.makeProvider(configuration: llmConfig, secretStore: secretStore, transport: transport)
             let reply = try await provider.complete(LLMRequest(
                 systemPrompt: "Reply with OK.", userPrompt: "ping", model: llmConfig.modelName,
-                temperature: 0, maxTokens: 16, responseJSONObject: false
+                temperature: 0, maxTokens: llmConfig.maxTokens.flatMap { $0 > 0 ? $0 : nil } ?? 512, responseJSONObject: false
             ))
             AppLog.ai.info("LLM connection test succeeded kind=\(llmConfig.kind.rawValue) model=\(llmConfig.modelName)")
             showConnectionTestMessage("连接成功：\(reply.prefix(80))", autoDismissAfter: .seconds(5))
@@ -720,7 +721,8 @@ final class AnalysisViewModel {
                     modelName: config.modelName,
                     chapterMaxCharactersPerChunk: VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: config.isLocalEndpoint, contextWindowTokens: config.contextWindowTokens),
                     referenceMaxCharacters: ReferenceContextBuilder.defaultMaxCharacters(isLocalEndpoint: config.isLocalEndpoint),
-                    maxConcurrentRequests: VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: config.isLocalEndpoint)
+                    maxConcurrentRequests: VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: config.isLocalEndpoint),
+                    defaultMaxTokens: config.maxTokens
                 )
                 let result = try await work(pipeline, refsSnapshot, reportProgress)
                 try Task.checkCancellation()
