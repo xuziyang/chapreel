@@ -299,6 +299,7 @@ final class AnalysisViewModel {
         }
         llmConfig.baseURL = parsed
         llmConfig.modelName = trimmedModel
+        llmConfig.contextWindowTokens = llmConfig.contextWindowTokens.flatMap { $0 > 0 ? $0 : nil }
         if let encoded = try? JSONEncoder().encode(llmConfig) { userDefaults.set(encoded, forKey: Self.configDefaultsKey) }
 
         let account = FileSecretStore.accountName(for: llmConfig.kind)
@@ -684,7 +685,7 @@ final class AnalysisViewModel {
                     provider: provider,
                     analysisRepository: analysisRepository,
                     modelName: config.modelName,
-                    chapterMaxCharactersPerChunk: VideoAnalysisPipeline.defaultChapterChunkCharacters(isLocalEndpoint: config.isLocalEndpoint),
+                    chapterMaxCharactersPerChunk: VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: config.isLocalEndpoint, contextWindowTokens: config.contextWindowTokens),
                     referenceMaxCharacters: ReferenceContextBuilder.defaultMaxCharacters(isLocalEndpoint: config.isLocalEndpoint),
                     maxConcurrentRequests: VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: config.isLocalEndpoint)
                 )

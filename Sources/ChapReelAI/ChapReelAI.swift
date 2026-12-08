@@ -23,9 +23,11 @@ public enum LLMProviderKind: String, Codable, CaseIterable, Sendable {
 /// Non-secret configuration for an LLM provider (API keys live in a user-only 0600 local secrets file).
 public struct LLMConfiguration: Codable, Equatable, Sendable {
     public var kind: LLMProviderKind; public var baseURL: URL; public var modelName: String; public var maxTokens: Int?
+    /// Model context window in tokens. When set, chapter chunking scales up so most videos fit a single LLM call.
+    public var contextWindowTokens: Int?
 
-    public init(kind: LLMProviderKind, baseURL: URL, modelName: String, maxTokens: Int? = 4096) {
-        self.kind = kind; self.baseURL = baseURL; self.modelName = modelName; self.maxTokens = maxTokens
+    public init(kind: LLMProviderKind, baseURL: URL, modelName: String, maxTokens: Int? = 4096, contextWindowTokens: Int? = nil) {
+        self.kind = kind; self.baseURL = baseURL; self.modelName = modelName; self.maxTokens = maxTokens; self.contextWindowTokens = contextWindowTokens
     }
 
     public static let ollamaDefault = LLMConfiguration(kind: .ollama, baseURL: LLMProviderKind.ollama.defaultBaseURL, modelName: LLMProviderKind.ollama.defaultModelName)

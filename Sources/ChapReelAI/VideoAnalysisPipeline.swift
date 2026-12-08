@@ -33,6 +33,18 @@ public actor VideoAnalysisPipeline {
         isLocalEndpoint ? 20_000 : 48_000
     }
 
+    /// Chapter chunk size derived from the model's context window when known; otherwise endpoint-class defaults.
+    /// Scales so long transcripts fit a single chaptering call, while ultra-long videos still fall back to map/reduce.
+    public static func chapterChunkCharacters(isLocalEndpoint: Bool, contextWindowTokens: Int?) -> Int {
+        if let tokens = contextWindowTokens, tokens > 0 {
+            // Reserve ~25% of the window for the system prompt, reference materials, and JSON output.
+            // Assume at worst ~1 token per transcript character (CJK-heavy) so the prompt always fits.
+            let derived = Int((Double(tokens) * 3.0) / 4.0)
+            return min(max(4_000, derived), 4_000_000)
+        }
+        return defaultChapterChunkCharacters(isLocalEndpoint: isLocalEndpoint)
+    }
+
     public static func defaultMaxConcurrentRequests(isLocalEndpoint: Bool) -> Int {
         isLocalEndpoint ? 1 : 4
     }

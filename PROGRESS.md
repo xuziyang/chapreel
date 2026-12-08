@@ -151,6 +151,7 @@
 - 移除章节检查器的手动添加章节入口，保留既有章节编辑与智能章节划分能力。
 - 新增按视频绑定的参考资料管理（`ReferenceMaterial`、`v7_reference_materials`、`GRDBReferenceMaterialRepository` 与 `ReferenceMaterialExtractor`），支持导入 PDF（`PDFKit`）、Markdown（`.md`）、纯文本（`.txt`）与网页 URL 正文提取，并在总结、智能章节划分、分章总结、AI 问答及字幕校准中按相关性与预算注入提示上下文。
 - 在字幕检查器新增直连大模型的「校准字幕」功能（`VideoAnalysisPipeline.calibrateSubtitles` + `SubtitleRepository.updateCuesText` 批量原子落库），保留原有时间戳与编辑状态标记，且完全独立于后台转录任务队列。
+- 设置页新增「上下文窗口」(tokens) 配置项（`LLMConfiguration.contextWindowTokens`）：设置后智能章节划分的转录分块预算按 `tokens × 75%` 缩放（上限 400 万字符），长上下文模型可单次调用完成划章并跳过 Map/Reduce 合并；留空则维持本地 20k / 云端 48k 默认分块。
 
 ---
 

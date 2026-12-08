@@ -125,6 +125,14 @@ struct CRSettingsSheet: View {
                 }
                 formRow("Base URL", placeholder: "http://127.0.0.1:11434/v1", text: $analysisVM.baseURLText)
                 formRow("模型名称", placeholder: "qwen2.5:14b", text: $analysisVM.llmConfig.modelName)
+                formRow(
+                    "上下文窗口",
+                    placeholder: "tokens，如 1000000；留空按默认分块",
+                    text: Binding(
+                        get: { analysisVM.llmConfig.contextWindowTokens.map(String.init) ?? "" },
+                        set: { analysisVM.llmConfig.contextWindowTokens = Int($0.filter(\.isNumber)) }
+                    )
+                )
                 HStack(spacing: 8) {
                     Text("API Key").font(CRFont.bodySmall).foregroundStyle(CRTheme.textSecondary).frame(width: 72, alignment: .leading)
                     SecureField("保存在本地受限权限文件中（本地模型可留空）", text: $analysisVM.apiKeyInput).textFieldStyle(.plain).font(CRFont.bodySmall).padding(.horizontal, 8).padding(.vertical, 6).crSurface(fill: CRTheme.inset, radius: 5)

@@ -411,6 +411,28 @@ struct VideoAnalysisPipelineTests {
         #expect(VideoAnalysisPipeline.defaultMaxConcurrentRequests(isLocalEndpoint: false) == 4)
     }
 
+    @Test("Context window overrides scale chapter chunk budget with sane bounds")
+    func chapterChunkCharactersScaleWithContextWindow() {
+        #expect(VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: false, contextWindowTokens: nil) == 48_000)
+        #expect(VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: true, contextWindowTokens: 0) == 20_000)
+        // 1M-token window: 75% usable, most videos fit a single chaptering call.
+        #expect(VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: false, contextWindowTokens: 1_000_000) == 750_000)
+        // Small windows still get a usable (not collapsed) budget.
+        #expect(VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: true, contextWindowTokens: 8_192) == 6_144)
+        // Absurdly large windows are capped so prompts stay bounded.
+        #expect(VideoAnalysisPipeline.chapterChunkCharacters(isLocalEndpoint: false, contextWindowTokens: 100_000_000) == 4_000_000)
+    }
+
+    @Test("LLMConfiguration persists contextWindowTokens and decodes legacy JSON without it")
+    func llmConfigurationContextWindowCodable() throws {
+        let config = LLMConfiguration(kind: .openAICompatible, baseURL: URL(string: "https://api.example.com/v1")!, modelName: "m", contextWindowTokens: 1_000_000)
+        let decoded = try JSONDecoder().decode(LLMConfiguration.self, from: JSONEncoder().encode(config))
+        #expect(decoded.contextWindowTokens == 1_000_000)
+
+        let legacy = Data(#"{"kind":"openai_compatible","baseURL":"https:\/\/api.example.com\/v1","modelName":"m","maxTokens":4096}"#.utf8)
+        #expect(try JSONDecoder().decode(LLMConfiguration.self, from: legacy).contextWindowTokens == nil)
+    }
+
     @Test("Multi-chunk generateChapters runs Map concurrently and skips Reduce when candidates are clean")
     func multiChunkChaptersConcurrentAndSkipsReduce() async throws {
         let db = try AppDatabase.inMemory()
