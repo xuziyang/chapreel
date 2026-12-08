@@ -62,8 +62,10 @@ public final class TranscriptionPipeline: Sendable {
         forceRegenerate: Bool = false,
         reportProgress: @escaping @Sendable (String, Double) async -> Void
     ) async throws -> TranscriptionResult {
+        let totalStart = ContinuousClock.now
         let normalizedLanguage = Self.normalizeLanguage(options.languageHint)
         let reporter = MonotonicProgressReporter(sink: reportProgress)
+        AppLog.asr.info("Starting ASR pipeline video=\(video.id.uuidString) preset=\(options.modelPreset.rawValue) lang=\(normalizedLanguage ?? "auto") force=\(forceRegenerate)")
 
         // 1. Reuse cached AI subtitle track matching language and model preset.
         if !forceRegenerate {
@@ -76,6 +78,7 @@ public final class TranscriptionPipeline: Sendable {
             }) {
                 let cachedCues = try await subtitleRepository.fetchCues(trackId: cachedTrack.id)
                 if !cachedCues.isEmpty {
+                    AppLog.asr.info("ASR cache hit video=\(video.id.uuidString) cues=\(cachedCues.count)")
                     await reporter.report("命中本地字幕缓存", 1.0, final: true)
                     return TranscriptionResult(track: cachedTrack, cues: cachedCues, fromCache: true)
                 }
@@ -89,21 +92,25 @@ public final class TranscriptionPipeline: Sendable {
         let wavURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: wavURL) }
 
+        let extractStart = ContinuousClock.now
         await reporter.report("提取音频", 0.02)
         try await audioExtractor.extractAudioToWAV(videoURL: videoURL, durationMs: video.durationMs, outputURL: wavURL) { fraction in
             let scaled = 0.02 + min(1.0, max(0.0, fraction)) * 0.13
             Task { await reporter.report("提取音频", scaled) }
         }
+        AppLog.asr.info("Extracted audio WAV for video=\(video.id.uuidString) in \(AppLog.elapsedMs(since: extractStart))ms")
 
         try Task.checkCancellation()
 
         // 3. Run local ASR inference.
+        let asrStart = ContinuousClock.now
         await reporter.report("本地语音识别", 0.15)
         let drafts = try await asrEngine.transcribe(audioURL: wavURL, language: normalizedLanguage) { fraction, stage in
             let scaled = 0.15 + min(1.0, max(0.0, fraction)) * 0.77
             let label = stage.isEmpty ? "本地语音识别" : stage
             Task { await reporter.report(label, scaled) }
         }
+        AppLog.asr.info("ASR inference completed video=\(video.id.uuidString) cues=\(drafts.count) elapsedMs=\(AppLog.elapsedMs(since: asrStart))")
 
         try Task.checkCancellation()
 
@@ -125,6 +132,7 @@ public final class TranscriptionPipeline: Sendable {
         try await subtitleRepository.saveTrack(track, cues: cues)
         let persistedCues = try await subtitleRepository.fetchCues(trackId: trackId)
         await reporter.report("已完成", 1.0, final: true)
+        AppLog.asr.info("Saved ASR track=\(trackId.uuidString) video=\(video.id.uuidString) cues=\(persistedCues.count) totalMs=\(AppLog.elapsedMs(since: totalStart))")
 
         return TranscriptionResult(track: track, cues: persistedCues, fromCache: false)
     }

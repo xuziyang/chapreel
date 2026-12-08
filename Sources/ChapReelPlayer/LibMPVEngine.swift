@@ -110,8 +110,17 @@ public final class LibMPVEngine: PlaybackEngine {
         }
         let hadExistingMPV = (mpv != nil)
         handleHolder.renderLayer = renderLayer
-        if mpv == nil { do { try initializeMPV() } catch { return } }
-        guard let mpv, renderLayer.attach(mpv: mpv) else { return }
+        if mpv == nil {
+            do { try initializeMPV() } catch {
+                AppLog.player.error("Failed to initialize libmpv during render layer attach: \(AppLog.truncate(String(describing: error)))")
+                return
+            }
+        }
+        guard let mpv, renderLayer.attach(mpv: mpv) else {
+            AppLog.player.error("Failed to attach MPVOpenGLLayer render context")
+            return
+        }
+        AppLog.player.debug("Attached MPVOpenGLLayer render context (hadExistingMPV=\(hadExistingMPV))")
 
         if let pending = pendingLoad {
             pendingLoad = nil
@@ -132,15 +141,20 @@ public final class LibMPVEngine: PlaybackEngine {
     /// Detaches an unmounted `MPVOpenGLLayer` and destroys its render context while keeping playback state intact.
     public func detach(renderLayer: MPVOpenGLLayer) {
         guard handleHolder.renderLayer === renderLayer else { return }
+        AppLog.player.debug("Detaching MPVOpenGLLayer render context")
         renderLayer.detachRenderContext()
         handleHolder.renderLayer = nil
     }
 
     public func load(url: URL, startPositionMs: Int64 = 0) async throws {
-        guard FileManager.default.fileExists(atPath: url.path) else { throw PlaybackEngineError.fileNotFound(url.path) }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            AppLog.player.error("Cannot load missing media file: \(url.lastPathComponent)")
+            throw PlaybackEngineError.fileNotFound(url.path)
+        }
         let targetMPV: OpaquePointer
         if renderMode == .embedded {
             guard let layer = handleHolder.renderLayer else {
+                AppLog.player.debug("Deferring load for \(url.lastPathComponent) until render layer attaches")
                 pendingLoad = (url, startPositionMs)
                 return
             }
@@ -156,6 +170,7 @@ public final class LibMPVEngine: PlaybackEngine {
             targetMPV = initializedMPV
         }
 
+        AppLog.player.info("Loading media \(url.lastPathComponent) startMs=\(startPositionMs)")
         currentLoadedURL = url
         let targetRate = pendingPlaybackRate ?? configuration.defaultPlaybackRate
         pendingPlaybackRate = nil
@@ -179,7 +194,11 @@ public final class LibMPVEngine: PlaybackEngine {
 
     public func seek(toMs positionMs: Int64) async {
         let clampedMs = max(0, positionMs)
-        try? runCommand("seek", args: [String(format: "%.3f", Double(clampedMs) / 1000.0), "absolute", "exact"])
+        do {
+            try runCommand("seek", args: [String(format: "%.3f", Double(clampedMs) / 1000.0), "absolute", "exact"])
+        } catch {
+            AppLog.player.warning("Seek to \(clampedMs)ms failed: \(AppLog.truncate(String(describing: error)))")
+        }
         currentState.positionMs = clampedMs; emitState()
     }
 
@@ -208,8 +227,12 @@ public final class LibMPVEngine: PlaybackEngine {
     }
 
     public func addExternalSubtitle(url: URL) async throws {
-        guard FileManager.default.fileExists(atPath: url.path) else { throw PlaybackEngineError.fileNotFound(url.path) }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            AppLog.player.error("External subtitle file not found: \(url.lastPathComponent)")
+            throw PlaybackEngineError.fileNotFound(url.path)
+        }
         try runCommand("sub-add", args: [url.path, "select"])
+        AppLog.player.info("Added external subtitle \(url.lastPathComponent)")
         if let mpv { drainPendingEvents(); refreshTracks(mpv: mpv) }
         emitState()
     }
@@ -225,6 +248,7 @@ public final class LibMPVEngine: PlaybackEngine {
         pendingLoad = nil; currentLoadedURL = nil; pendingPlaybackRate = nil
         handleHolder.renderLayer?.detachRenderContext()
         guard let handle = mpv else { return }
+        AppLog.player.info("Stopping libmpv engine")
         mpv_set_wakeup_callback(handle, nil, nil); eventQueue.sync {}
         handleHolder.destroyNow(terminateHandle: true); wakeupBridge = nil
         currentState.isPlaying = false; currentState.positionMs = 0; currentState.durationMs = 0; currentState.videoSize = nil
@@ -232,7 +256,10 @@ public final class LibMPVEngine: PlaybackEngine {
     }
 
     private func initializeMPV() throws {
-        guard let handle = mpv_create() else { throw PlaybackEngineError.initializationFailed(-1) }
+        guard let handle = mpv_create() else {
+            AppLog.player.error("mpv_create() returned nil")
+            throw PlaybackEngineError.initializationFailed(-1)
+        }
         for (k, v) in [("keep-open", "yes"), ("osc", "no"), ("osd-level", "0"), ("input-default-bindings", "no"),
                        ("input-vo-keyboard", "no"), ("subs-match-os-language", "yes"), ("subs-fallback", "yes"), ("ytdl", "no")] {
             mpv_set_option_string(handle, k, v)
@@ -245,7 +272,11 @@ public final class LibMPVEngine: PlaybackEngine {
         case .headless: mpv_set_option_string(handle, "vo", "null"); mpv_set_option_string(handle, "ao", "null"); mpv_set_option_string(handle, "terminal", "no")
         }
         let status = mpv_initialize(handle)
-        guard status >= 0 else { mpv_terminate_destroy(handle); throw PlaybackEngineError.initializationFailed(status) }
+        guard status >= 0 else {
+            AppLog.player.error("mpv_initialize failed with status=\(status)")
+            mpv_terminate_destroy(handle)
+            throw PlaybackEngineError.initializationFailed(status)
+        }
 
         for (prop, fmt) in [("time-pos", MPV_FORMAT_DOUBLE), ("duration", MPV_FORMAT_DOUBLE), ("pause", MPV_FORMAT_FLAG),
                              ("speed", MPV_FORMAT_DOUBLE), ("volume", MPV_FORMAT_DOUBLE), ("mute", MPV_FORMAT_FLAG),
@@ -257,6 +288,7 @@ public final class LibMPVEngine: PlaybackEngine {
         let ptr = Unmanaged.passRetained(bridge).toOpaque()
         self.wakeupBridge = bridge; handleHolder.retainedBridgePtr = ptr; self.mpv = handle
         mpv_set_wakeup_callback(handle, mpvWakeupCallback, ptr)
+        AppLog.player.info("Initialized libmpv (mode=\(String(describing: renderMode)))")
     }
 
     fileprivate func drainPendingEvents() {
@@ -270,11 +302,20 @@ public final class LibMPVEngine: PlaybackEngine {
                     stateChanged = stateChanged || res.changed
                     needsTrackRefresh = needsTrackRefresh || res.refreshTracks
                 }
-            case MPV_EVENT_FILE_LOADED: needsTrackRefresh = true; stateChanged = true
+            case MPV_EVENT_FILE_LOADED:
+                AppLog.player.debug("libmpv file loaded")
+                needsTrackRefresh = true; stateChanged = true
             case MPV_EVENT_END_FILE:
-                let reason = UnsafePointer<mpv_event_end_file>(OpaquePointer(event.pointee.data))?.pointee.reason
+                let endFile = UnsafePointer<mpv_event_end_file>(OpaquePointer(event.pointee.data))?.pointee
+                let reason = endFile?.reason
+                if reason == MPV_END_FILE_REASON_ERROR {
+                    AppLog.player.warning("libmpv end-file error code=\(endFile?.error ?? 0)")
+                } else {
+                    AppLog.player.debug("libmpv end-file reason=\(reason?.rawValue ?? 0)")
+                }
                 if reason != MPV_END_FILE_REASON_STOP { currentState.isPlaying = false; stateChanged = true }
             case MPV_EVENT_SHUTDOWN:
+                AppLog.player.info("libmpv shutdown event received")
                 handleHolder.destroyNow(terminateHandle: true); wakeupBridge = nil
                 currentState.isPlaying = false; emitState(); return
             default: break
@@ -351,7 +392,10 @@ public final class LibMPVEngine: PlaybackEngine {
         var cStrings: [UnsafePointer<CChar>?] = ([command] + args.map(Optional.some) + [nil]).map { $0.flatMap { UnsafePointer<CChar>(strdup($0)) } }
         defer { for p in cStrings where p != nil { free(UnsafeMutablePointer(mutating: p!)) } }
         let status = mpv_command(mpv, &cStrings)
-        if status < 0 { throw PlaybackEngineError.commandFailed(command, status) }
+        if status < 0 {
+            AppLog.player.error("mpv_command(\(command)) failed with status=\(status)")
+            throw PlaybackEngineError.commandFailed(command, status)
+        }
     }
 
     private func setFlag(_ name: String, _ flag: Bool) { guard let mpv else { return }; var v: Int32 = flag ? 1 : 0; mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &v) }

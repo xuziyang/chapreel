@@ -42,6 +42,7 @@ public actor MediaLibraryService {
         let bookmarkData = try? canonical.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         let folder = LibraryFolder(path: canonical.path, bookmarkData: bookmarkData)
         try await folderRepository.add(folder)
+        AppLog.library.info("Added library folder \(canonical.lastPathComponent)")
         if let stored = try await folderRepository.list().first(where: { $0.path == canonical.path }) {
             return stored
         }
@@ -50,11 +51,13 @@ public actor MediaLibraryService {
 
     public func removeFolder(id: UUID) async throws {
         try await folderRepository.remove(id: id)
+        AppLog.library.info("Removed library folder id=\(id.uuidString)")
     }
 
     /// Imports every video under the watched folders, generates missing thumbnails,
     /// and returns the refreshed library snapshot.
     public func refresh(restoringFolderId: UUID? = nil) async throws -> LibrarySnapshot {
+        let start = ContinuousClock.now
         let folders = try await folderRepository.list()
         let initialVideos = try await videoRepository.listAll()
         var existingByResolvedPath: [String: VideoItem] = [:]
@@ -66,19 +69,30 @@ public actor MediaLibraryService {
 
         for folder in folders {
             guard let url = MediaImportService.resolveLocalURL(bookmarkData: folder.bookmarkData, fallbackPath: folder.path) else {
+                AppLog.library.warning("Library folder unavailable during refresh: \(folder.displayName)")
                 continue
             }
-            let imported = (try? await importService.importURLs(
-                [url],
-                skipUnreadable: true,
-                existingByResolvedPath: existingByResolvedPath,
-                restoreRemoved: folder.id == restoringFolderId
-            )) ?? []
+            let imported: [VideoItem]
+            do {
+                imported = try await importService.importURLs(
+                    [url],
+                    skipUnreadable: true,
+                    existingByResolvedPath: existingByResolvedPath,
+                    restoreRemoved: folder.id == restoringFolderId
+                )
+            } catch {
+                AppLog.library.warning("Failed to scan library folder \(folder.displayName): \(AppLog.truncate(error.localizedDescription))")
+                imported = []
+            }
             for item in imported {
                 let resolved = URL(fileURLWithPath: item.filePath).resolvingSymlinksInPath().standardizedFileURL.path
                 existingByResolvedPath[resolved] = item
             }
-            try? await folderRepository.markScanned(id: folder.id, at: Date())
+            do {
+                try await folderRepository.markScanned(id: folder.id, at: Date())
+            } catch {
+                AppLog.library.warning("Failed to update scan timestamp for folder \(folder.displayName): \(AppLog.truncate(error.localizedDescription))")
+            }
         }
 
         var videos = try await videoRepository.listAll()
@@ -93,6 +107,7 @@ public actor MediaLibraryService {
             return (idx, video, fileURL)
         }
 
+        var generatedCount = 0
         if !missingTargets.isEmpty {
             let generator = self.thumbnailGenerator
             let generated = await withTaskGroup(of: (Int, UUID, String?).self, returning: [(Int, UUID, String?)].self) { group in
@@ -100,8 +115,13 @@ public actor MediaLibraryService {
                 for _ in 0..<4 {
                     guard let next = iterator.next() else { break }
                     group.addTask {
-                        let path = try? await generator.generateThumbnail(forVideoId: next.video.id, videoURL: next.url, durationMs: next.video.durationMs)
-                        return (next.index, next.video.id, path)
+                        do {
+                            let path = try await generator.generateThumbnail(forVideoId: next.video.id, videoURL: next.url, durationMs: next.video.durationMs)
+                            return (next.index, next.video.id, path)
+                        } catch {
+                            AppLog.library.warning("Thumbnail generation failed for video \(next.video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
+                            return (next.index, next.video.id, nil)
+                        }
                     }
                 }
                 var results: [(Int, UUID, String?)] = []
@@ -109,8 +129,13 @@ public actor MediaLibraryService {
                     results.append(item)
                     if let next = iterator.next() {
                         group.addTask {
-                            let path = try? await generator.generateThumbnail(forVideoId: next.video.id, videoURL: next.url, durationMs: next.video.durationMs)
-                            return (next.index, next.video.id, path)
+                            do {
+                                let path = try await generator.generateThumbnail(forVideoId: next.video.id, videoURL: next.url, durationMs: next.video.durationMs)
+                                return (next.index, next.video.id, path)
+                            } catch {
+                                AppLog.library.warning("Thumbnail generation failed for video \(next.video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
+                                return (next.index, next.video.id, nil)
+                            }
                         }
                     }
                 }
@@ -119,11 +144,18 @@ public actor MediaLibraryService {
 
             for (idx, videoId, path) in generated {
                 guard let path else { continue }
+                generatedCount += 1
                 videos[idx].thumbnailPath = path
-                try? await videoRepository.updateThumbnail(videoId: videoId, thumbnailPath: path)
+                do {
+                    try await videoRepository.updateThumbnail(videoId: videoId, thumbnailPath: path)
+                } catch {
+                    AppLog.library.warning("Failed to persist thumbnail path for video \(videoId.uuidString): \(AppLog.truncate(error.localizedDescription))")
+                }
             }
         }
 
-        return LibrarySnapshot(folders: try await folderRepository.list(), videos: videos)
+        let refreshedFolders = try await folderRepository.list()
+        AppLog.library.info("Library refresh completed: folders=\(refreshedFolders.count) videos=\(videos.count) missingThumbs=\(missingTargets.count) generatedThumbs=\(generatedCount) elapsedMs=\(AppLog.elapsedMs(since: start))")
+        return LibrarySnapshot(folders: refreshedFolders, videos: videos)
     }
 }

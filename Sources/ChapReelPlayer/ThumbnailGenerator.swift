@@ -34,9 +34,11 @@ public struct VideoThumbnailGenerator: ThumbnailGenerating {
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let targetURL = outputDirectory.appendingPathComponent("\(videoId.uuidString).jpg")
         guard let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.82]) else {
+            AppLog.library.warning("Failed to encode JPEG thumbnail for video \(videoId.uuidString)")
             return nil
         }
         try data.write(to: targetURL, options: .atomic)
+        AppLog.library.debug("Generated thumbnail for video \(videoId.uuidString) at \(String(format: "%.2f", capture))s")
         return targetURL.path
     }
 

@@ -1,3 +1,4 @@
+import ChapReelCore
 import CoreServices
 import Foundation
 
@@ -37,11 +38,15 @@ public final class DirectoryWatcher: @unchecked Sendable {
                 FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
                 0.5,
                 flags
-            ) else { return }
+            ) else {
+                AppLog.library.error("FSEventStreamCreate failed for \(canonical.count) directories")
+                return
+            }
 
             self.stream = created
             FSEventStreamSetDispatchQueue(created, self.queue)
             FSEventStreamStart(created)
+            AppLog.library.info("Started directory watcher for \(canonical.count) folders")
         }
     }
 
@@ -67,6 +72,7 @@ public final class DirectoryWatcher: @unchecked Sendable {
 
     private func stopOnQueue() {
         if let stream {
+            AppLog.library.info("Stopped directory watcher")
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
@@ -82,6 +88,7 @@ public final class DirectoryWatcher: @unchecked Sendable {
             guard let self, self.stream != nil else { return }
             self.pendingNotification?.cancel()
             let work = DispatchWorkItem { [weak self] in
+                AppLog.library.debug("Directory watcher debounced change fired")
                 self?.onChange?()
             }
             self.pendingNotification = work

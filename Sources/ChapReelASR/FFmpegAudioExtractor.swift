@@ -24,15 +24,18 @@ public final class FFmpegAudioExtractor: AudioExtracting, Sendable {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
         guard FileManager.default.fileExists(atPath: videoURL.path) else {
+            AppLog.asr.error("FFmpeg input missing: \(videoURL.lastPathComponent)")
             throw AudioExtractionError.inputNotFound(videoURL.path)
         }
         guard let ffmpegPath = Self.locateFFmpeg(explicitPath: explicitFFmpegPath) else {
+            AppLog.asr.error("FFmpeg executable not found")
             throw AudioExtractionError.ffmpegNotFound
         }
 
         try? FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: outputURL)
 
+        AppLog.asr.debug("Launching ffmpeg (\(ffmpegPath)) for \(videoURL.lastPathComponent) durationMs=\(durationMs)")
         let args = [
             "-y", "-nostdin", "-i", videoURL.path,
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
@@ -52,14 +55,17 @@ public final class FFmpegAudioExtractor: AudioExtracting, Sendable {
             )
         } catch is CancellationError {
             try? FileManager.default.removeItem(at: outputURL)
+            AppLog.asr.warning("FFmpeg extraction cancelled for \(videoURL.lastPathComponent)")
             throw AudioExtractionError.cancelled
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
+            AppLog.asr.error("FFmpeg launch error: \(AppLog.truncate(error.localizedDescription))")
             throw AudioExtractionError.processFailed(-1, error.localizedDescription)
         }
 
         if result.cancelled {
             try? FileManager.default.removeItem(at: outputURL)
+            AppLog.asr.warning("FFmpeg extraction cancelled for \(videoURL.lastPathComponent)")
             throw AudioExtractionError.cancelled
         }
 
@@ -67,12 +73,15 @@ public final class FFmpegAudioExtractor: AudioExtracting, Sendable {
             try? FileManager.default.removeItem(at: outputURL)
             if result.stderrTail.localizedCaseInsensitiveContains("does not contain any stream")
                 || result.stderrTail.localizedCaseInsensitiveContains("matches no streams") {
+                AppLog.asr.warning("FFmpeg found no audio stream in \(videoURL.lastPathComponent)")
                 throw AudioExtractionError.noAudioStream
             }
+            AppLog.asr.error("FFmpeg failed exitCode=\(result.exitCode) stderr=\(AppLog.truncate(result.stderrTail))")
             throw AudioExtractionError.processFailed(result.exitCode, result.stderrTail)
         }
 
         guard FileManager.default.fileExists(atPath: outputURL.path) else {
+            AppLog.asr.warning("FFmpeg produced no WAV output for \(videoURL.lastPathComponent)")
             throw AudioExtractionError.noAudioStream
         }
         onProgress(1.0)

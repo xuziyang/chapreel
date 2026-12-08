@@ -44,6 +44,7 @@ public struct ReferenceMaterialExtractor: Sendable {
     public func extractFromFile(url: URL, videoId: UUID) throws -> ReferenceMaterial {
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         guard FileManager.default.fileExists(atPath: resolved.path) else {
+            AppLog.ai.warning("Reference file not found: \(resolved.lastPathComponent)")
             throw ReferenceMaterialError.fileNotFound(resolved.path)
         }
 
@@ -57,6 +58,7 @@ public struct ReferenceMaterialExtractor: Sendable {
         case "pdf":
             kind = .pdf
             guard let document = PDFDocument(url: resolved) else {
+                AppLog.ai.error("Failed to open PDF reference: \(resolved.lastPathComponent)")
                 throw ReferenceMaterialError.unreadablePDF
             }
             var pages: [String] = []
@@ -83,15 +85,18 @@ public struct ReferenceMaterialExtractor: Sendable {
             rawText = try readTextFile(at: resolved)
 
         default:
+            AppLog.ai.warning("Unsupported reference file extension: .\(ext)")
             throw ReferenceMaterialError.unsupportedFileType(ext)
         }
 
         let normalized = Self.normalizeText(rawText)
         guard !normalized.isEmpty else {
+            AppLog.ai.warning("Reference file contained no extractable text: \(resolved.lastPathComponent)")
             throw ReferenceMaterialError.emptyContent
         }
 
         let finalTitle = (rawTitle?.isEmpty == false) ? rawTitle! : (fallbackTitle.isEmpty ? resolved.lastPathComponent : fallbackTitle)
+        AppLog.ai.info("Extracted reference file kind=\(kind.rawValue) file=\(resolved.lastPathComponent) chars=\(normalized.count)")
         return ReferenceMaterial(
             videoId: videoId,
             kind: kind,
@@ -103,13 +108,17 @@ public struct ReferenceMaterialExtractor: Sendable {
 
     public func extractFromURL(_ rawURL: String, videoId: UUID) async throws -> ReferenceMaterial {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw ReferenceMaterialError.invalidURL(rawURL) }
+        guard !trimmed.isEmpty else {
+            AppLog.ai.warning("Empty reference URL rejected")
+            throw ReferenceMaterialError.invalidURL(rawURL)
+        }
 
         let normalizedInput = (!trimmed.contains("://") && trimmed.contains(".")) ? "https://\(trimmed)" : trimmed
         guard let url = URL(string: normalizedInput),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty else {
+            AppLog.ai.warning("Invalid reference URL rejected")
             throw ReferenceMaterialError.invalidURL(rawURL)
         }
 
@@ -120,6 +129,7 @@ public struct ReferenceMaterialExtractor: Sendable {
 
         let response = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
+            AppLog.ai.error("Reference URL fetch failed host=\(host) status=\(response.statusCode)")
             throw ReferenceMaterialError.httpError(statusCode: response.statusCode)
         }
 
@@ -140,12 +150,14 @@ public struct ReferenceMaterialExtractor: Sendable {
 
         let normalized = Self.normalizeText(rawText)
         guard !normalized.isEmpty else {
+            AppLog.ai.warning("Reference URL returned empty content host=\(host)")
             throw ReferenceMaterialError.emptyContent
         }
 
         let path = (url.path == "/" || url.path.isEmpty) ? "" : url.path
         let fallbackTitle = host + path
         let finalTitle = (extractedTitle?.isEmpty == false) ? extractedTitle! : fallbackTitle
+        AppLog.ai.info("Extracted reference webpage host=\(host) status=\(response.statusCode) chars=\(normalized.count)")
         return ReferenceMaterial(
             videoId: videoId,
             kind: .webpage,

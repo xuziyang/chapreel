@@ -1,10 +1,14 @@
 import AppKit
+import ChapReelCore
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var appState: AppState?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let logPath = AppLog.defaultLogFileURL.path
+        AppLog.app.info("ChapReel launched on macOS \(osVersion); logFile=\(logPath)")
         NSApp.setActivationPolicy(.regular)
         if let iconURL = Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),
            let icon = NSImage(contentsOf: iconURL) {
@@ -12,7 +16,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
     }
-    func applicationWillTerminate(_ notification: Notification) { appState?.handleAppWillTerminateSync() }
+    func applicationWillTerminate(_ notification: Notification) {
+        AppLog.app.info("ChapReel terminating")
+        appState?.handleAppWillTerminateSync()
+        AppLog.flush()
+    }
 }
 
 @main

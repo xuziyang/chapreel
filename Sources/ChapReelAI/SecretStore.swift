@@ -1,3 +1,4 @@
+import ChapReelCore
 import Darwin
 import Foundation
 
@@ -62,6 +63,7 @@ public actor FileSecretStore: SecretStore {
         var secrets = FileManager.default.fileExists(atPath: fileURL.path) ? try loadSecrets() : [:]
         secrets[account] = trimmed
         try writeSecretsAtomically(secrets)
+        AppLog.ai.info("Saved API secret for account=\(account)")
     }
 
     public func deleteSecret(forAccount account: String) async throws {
@@ -77,15 +79,18 @@ public actor FileSecretStore: SecretStore {
         if secrets.isEmpty {
             do {
                 try FileManager.default.removeItem(at: fileURL)
+                AppLog.ai.info("Deleted API secret for account=\(account) (removed empty store)")
             } catch CocoaError.fileNoSuchFile {
                 return
             } catch {
+                AppLog.ai.error("Failed to remove empty secret store: \(AppLog.truncate(error.localizedDescription))")
                 throw SecretStoreError.ioFailed(error.localizedDescription)
             }
             return
         }
 
         try writeSecretsAtomically(secrets)
+        AppLog.ai.info("Deleted API secret for account=\(account)")
     }
 
     private func loadSecrets() throws -> [String: String] {
@@ -93,6 +98,7 @@ public actor FileSecretStore: SecretStore {
         do {
             data = try Data(contentsOf: fileURL)
         } catch {
+            AppLog.ai.error("Failed to read secret store: \(AppLog.truncate(error.localizedDescription))")
             throw SecretStoreError.ioFailed(error.localizedDescription)
         }
 
@@ -103,6 +109,7 @@ public actor FileSecretStore: SecretStore {
         do {
             return try JSONDecoder().decode([String: String].self, from: data)
         } catch {
+            AppLog.ai.error("Secret store JSON corrupted: \(AppLog.truncate(error.localizedDescription))")
             throw SecretStoreError.corruptedData(error.localizedDescription)
         }
     }

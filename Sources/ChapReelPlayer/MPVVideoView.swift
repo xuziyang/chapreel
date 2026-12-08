@@ -1,4 +1,5 @@
 import AppKit
+import ChapReelCore
 import CLibmpv
 import Darwin
 import OpenGL.GL3
@@ -123,6 +124,7 @@ public final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
             renderContext = created
             retainedCallbackBridgePtr = bridgePtr
         }
+        AppLog.player.debug("Created mpv OpenGL render context")
         requestDisplay()
         return true
     }
@@ -300,6 +302,7 @@ public final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
             return pair
         }
         if let rc {
+            AppLog.player.debug("Releasing mpv OpenGL render context")
             mpv_render_context_set_update_callback(rc, nil, nil)
             if let ctx = ownedCGLContext {
                 CGLLockContext(ctx)
@@ -318,11 +321,17 @@ public final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
 
     private func ensureCGLContextLocked() -> CGLContextObj? {
         if let ownedCGLContext { return ownedCGLContext }
-        guard let pf = ownedPixelFormat ?? Self.createPixelFormat() else { return nil }
+        guard let pf = ownedPixelFormat ?? Self.createPixelFormat() else {
+            AppLog.player.error("Failed to create OpenGL 3.2 Core CGLPixelFormat")
+            return nil
+        }
         ownedPixelFormat = pf
         var ctx: CGLContextObj?
         let err = CGLCreateContext(pf, nil, &ctx)
-        guard err == kCGLNoError, let ctx else { return nil }
+        guard err == kCGLNoError, let ctx else {
+            AppLog.player.error("CGLCreateContext failed with error=\(err.rawValue)")
+            return nil
+        }
         ownedCGLContext = ctx
         return ctx
     }
@@ -358,7 +367,10 @@ public final class MPVOpenGLLayer: CAOpenGLLayer, @unchecked Sendable {
                 return mpv_render_context_create(&created, handle, &params)
             }
         }
-        guard status >= 0, let created else { return nil }
+        guard status >= 0, let created else {
+            AppLog.player.error("mpv_render_context_create failed with status=\(status)")
+            return nil
+        }
         let bridge = MPVRenderCallbackBridge(layer: self)
         let bridgePtr = Unmanaged.passRetained(bridge).toOpaque()
         mpv_render_context_set_update_callback(created, mpvRenderUpdateCallback, bridgePtr)

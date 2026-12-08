@@ -54,6 +54,21 @@ struct CRSettingsSheet: View {
                     shortcutRow(action)
                 }
             }.crCard(padding: 14)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("诊断日志").font(CRFont.headline).foregroundStyle(CRTheme.textPrimary)
+                    Spacer()
+                    Button("打开日志文件夹") { appState.revealLogsInFinder() }.buttonStyle(CRSecondaryButtonStyle(height: 24, horizontalPadding: 8))
+                }
+                Toggle("记录详细调试日志", isOn: Binding(get: { appState.isVerboseLoggingEnabled }, set: { appState.setVerboseLoggingEnabled($0) }))
+                    .font(CRFont.bodySmall)
+                Text("~/Library/Logs/ChapReel/chapreel.log")
+                    .font(CRFont.monoSmall)
+                    .foregroundStyle(CRTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }.crCard(padding: 14)
         }
     }
 

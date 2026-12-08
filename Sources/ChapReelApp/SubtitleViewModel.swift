@@ -124,8 +124,10 @@ final class SubtitleViewModel {
         cancelEditing()
         do {
             try await subtitleRepository.setActiveTrack(videoId: track.videoId, trackId: track.id)
+            AppLog.subtitles.info("Switched active subtitle track=\(track.id.uuidString) video=\(track.videoId.uuidString)")
             await reloadTracksAndCues(for: track.videoId, subtitleRepository: subtitleRepository)
         } catch {
+            AppLog.subtitles.error("Failed to switch subtitle track \(track.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError("切换字幕轨道失败：\(error.localizedDescription)")
         }
     }
@@ -150,6 +152,7 @@ final class SubtitleViewModel {
             cancelEditing()
             rebuildTimelineIndex(forceRefreshActiveCue: true)
         } catch {
+            AppLog.subtitles.error("Failed to save subtitle cue edit id=\(cueId): \(AppLog.truncate(error.localizedDescription))")
             showError("保存字幕修改失败：\(error.localizedDescription)")
         }
     }
@@ -195,9 +198,11 @@ final class SubtitleViewModel {
             } else {
                 try await jobQueue.enqueue(videoId: video.id, jobType: .asr, work: work)
             }
+            AppLog.asr.info("Submitted ASR job=\(job.id.uuidString) video=\(video.id.uuidString) retry=\(existingJob != nil) preset=\(preset.rawValue)")
             activeJobId = job.id
             await awaitCompletion(of: job.id, for: video.id, subtitleRepository: subtitleRepository)
         } catch {
+            AppLog.asr.error("Failed to submit ASR job for video \(video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             resetProgressState()
             showError("\(existingJob == nil ? "创建字幕任务" : "重试")失败：\(error.localizedDescription)")
         }
@@ -222,8 +227,10 @@ final class SubtitleViewModel {
         }
         do {
             try content.write(to: destinationURL, atomically: true, encoding: .utf8)
+            AppLog.subtitles.info("Exported subtitles format=\(format.rawValue) cues=\(cues.count) file=\(destinationURL.lastPathComponent)")
             showNotice("已导出字幕到 \(destinationURL.lastPathComponent)")
         } catch {
+            AppLog.subtitles.error("Failed to export subtitles (\(format.rawValue)): \(AppLog.truncate(error.localizedDescription))")
             showError("导出字幕失败：\(error.localizedDescription)")
         }
     }
@@ -238,7 +245,10 @@ final class SubtitleViewModel {
 
     func clearModelCache() {
         do { try modelManager.clearModelCache(); refreshRuntimeStatus(); showNotice("已清理本地 Whisper 模型缓存。") }
-        catch { showError("清理缓存失败：\(error.localizedDescription)") }
+        catch {
+            AppLog.asr.error("Failed to clear Whisper model cache: \(AppLog.truncate(error.localizedDescription))")
+            showError("清理缓存失败：\(error.localizedDescription)")
+        }
     }
 
     private func reloadTracksAndCues(for videoId: UUID, subtitleRepository: any SubtitleRepository) async {
@@ -248,6 +258,7 @@ final class SubtitleViewModel {
             cues = if let activeTrack { try await subtitleRepository.fetchCues(trackId: activeTrack.id) } else { [] }
             rebuildTimelineIndex(forceRefreshActiveCue: true)
         } catch {
+            AppLog.subtitles.error("Failed to reload subtitles for video \(videoId.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError("加载字幕失败：\(error.localizedDescription)")
         }
     }
@@ -277,9 +288,15 @@ final class SubtitleViewModel {
         switch finalStatus {
         case .completed:
             await reloadTracksAndCues(for: videoId, subtitleRepository: subtitleRepository)
+            AppLog.asr.info("ASR job=\(jobId.uuidString) completed for video=\(videoId.uuidString) cues=\(cues.count)")
             if !cues.isEmpty { showNotice("AI 字幕就绪（共 \(cues.count) 条）") }
-        case .cancelled: showNotice("已取消字幕生成任务")
-        case .failed: showError((try? await jobQueue.listJobs(videoId: videoId))?.first { $0.id == jobId }?.errorMessage ?? "AI 字幕生成失败")
+        case .cancelled:
+            AppLog.asr.info("ASR job=\(jobId.uuidString) cancelled for video=\(videoId.uuidString)")
+            showNotice("已取消字幕生成任务")
+        case .failed:
+            let errMsg = (try? await jobQueue.listJobs(videoId: videoId))?.first { $0.id == jobId }?.errorMessage ?? "AI 字幕生成失败"
+            AppLog.asr.error("ASR job=\(jobId.uuidString) failed for video=\(videoId.uuidString): \(AppLog.truncate(errMsg))")
+            showError(errMsg)
         case .queued, .running: break
         }
     }

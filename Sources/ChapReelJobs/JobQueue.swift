@@ -40,13 +40,22 @@ public actor JobQueue {
         }
     }
 
-    public func recoverInterruptedJobs() async throws { try await jobRepository.markInterruptedJobsAsFailed() }
+    public func recoverInterruptedJobs() async throws {
+        do {
+            try await jobRepository.markInterruptedJobsAsFailed()
+            AppLog.jobs.info("Recovered interrupted background jobs")
+        } catch {
+            AppLog.jobs.error("Failed to recover interrupted jobs: \(AppLog.truncate(error.localizedDescription))")
+            throw error
+        }
+    }
 
     @discardableResult
     public func enqueue(videoId: UUID, jobType: AIJobType, payloadJSON: String? = nil, work: @escaping JobWork) async throws -> AIJob {
         let job = AIJob(videoId: videoId, jobType: jobType, status: .queued, stageLabel: "排队中", progress: 0.0, payloadJSON: payloadJSON)
         try await jobRepository.create(job)
         pendingJobs.append(PendingJob(job: job, work: work))
+        AppLog.jobs.info("Enqueued job \(job.id.uuidString) type=\(jobType.rawValue) video=\(videoId.uuidString)")
         emit(JobProgressEvent(jobId: job.id, status: .queued, stageLabel: job.stageLabel, progress: 0.0))
         scheduleIfPossible()
         return job
@@ -57,12 +66,20 @@ public actor JobQueue {
             pendingJobs.remove(at: idx)
             let finalProgress = latestProgress[jobId] ?? 0.0
             clearProgressTracking(for: jobId); recordTerminalStatus(.cancelled, for: jobId)
-            try? await jobRepository.updateProgress(jobId: jobId, status: .cancelled, stageLabel: "已取消", progress: finalProgress, errorMessage: nil)
+            do {
+                try await jobRepository.updateProgress(jobId: jobId, status: .cancelled, stageLabel: "已取消", progress: finalProgress, errorMessage: nil)
+            } catch {
+                AppLog.jobs.warning("Failed to persist queued job cancellation \(jobId.uuidString): \(AppLog.truncate(error.localizedDescription))")
+            }
+            AppLog.jobs.info("Cancelled queued job \(jobId.uuidString)")
             emit(JobProgressEvent(jobId: jobId, status: .cancelled, stageLabel: "已取消", progress: finalProgress))
             resumeWaiters(jobId: jobId, status: .cancelled)
             return
         }
-        if let task = runningTasks[jobId] { cancelledIds.insert(jobId); task.cancel() }
+        if let task = runningTasks[jobId] {
+            AppLog.jobs.info("Requesting cancellation for running job \(jobId.uuidString)")
+            cancelledIds.insert(jobId); task.cancel()
+        }
     }
 
     /// Increments the retry counter and re-queues, ignoring duplicate calls while active/finalizing.
@@ -76,6 +93,7 @@ public actor JobQueue {
         cancelledIds.remove(jobId); finalizingJobIds.remove(jobId); terminalStatuses.removeValue(forKey: jobId)
         latestProgress[jobId] = 0.0; lastPersistedProgress[jobId] = 0.0; lastPersistedStage[jobId] = "重试排队中"
         pendingJobs.append(PendingJob(job: refreshed, work: work))
+        AppLog.jobs.info("Retrying job \(refreshed.id.uuidString) attempt=\(refreshed.retryCount) type=\(refreshed.jobType.rawValue)")
         emit(JobProgressEvent(jobId: refreshed.id, status: .queued, stageLabel: "重试排队中", progress: 0.0))
         scheduleIfPossible()
         return refreshed
@@ -118,18 +136,24 @@ public actor JobQueue {
         let jobId = pending.job.id
         runningJobTypes[jobId] = pending.job.jobType
         if isHeavy(pending.job.jobType) { runningHeavyCount += 1 } else { runningLightCount += 1 }
+        AppLog.jobs.info("Starting job \(jobId.uuidString) type=\(pending.job.jobType.rawValue) heavy=\(runningHeavyCount)/\(maxConcurrentHeavyJobs) light=\(runningLightCount)/\(maxConcurrentLightJobs)")
         runningTasks[jobId] = Task { [weak self] in await self?.execute(job: pending.job, work: pending.work) }
     }
 
     private func execute(job: AIJob, work: JobWork) async {
         let jobId = job.id
+        let startedAt = ContinuousClock.now
         latestProgress[jobId] = 0.0; lastPersistedProgress[jobId] = 0.0; lastPersistedStage[jobId] = "准备中"
         var finalStatus: AIJobStatus = .completed, finalStage = "已完成", finalProgress = 1.0, finalError: String?
 
         if cancelledIds.contains(jobId) || Task.isCancelled {
             finalStatus = .cancelled; finalStage = "已取消"; finalProgress = 0.0
         } else {
-            try? await jobRepository.updateProgress(jobId: jobId, status: .running, stageLabel: "准备中", progress: 0.0, errorMessage: nil)
+            do {
+                try await jobRepository.updateProgress(jobId: jobId, status: .running, stageLabel: "准备中", progress: 0.0, errorMessage: nil)
+            } catch {
+                AppLog.jobs.warning("Failed to persist job running state \(jobId.uuidString): \(AppLog.truncate(error.localizedDescription))")
+            }
             emit(JobProgressEvent(jobId: jobId, status: .running, stageLabel: "准备中", progress: 0.0))
             do {
                 try Task.checkCancellation()
@@ -145,7 +169,25 @@ public actor JobQueue {
         finalizingJobIds.insert(jobId)
         if let pendingWrite = inFlightProgressWrites.removeValue(forKey: jobId) { await pendingWrite.value }
         let repo = jobRepository, (s, st, p, e) = (finalStatus, finalStage, finalProgress, finalError)
-        await Task.detached { try? await repo.updateProgress(jobId: jobId, status: s, stageLabel: st, progress: p, errorMessage: e) }.value
+        await Task.detached {
+            do {
+                try await repo.updateProgress(jobId: jobId, status: s, stageLabel: st, progress: p, errorMessage: e)
+            } catch {
+                AppLog.jobs.warning("Failed to persist job terminal state \(jobId.uuidString) status=\(s.rawValue): \(AppLog.truncate(error.localizedDescription))")
+            }
+        }.value
+
+        let elapsedMs = AppLog.elapsedMs(since: startedAt)
+        switch finalStatus {
+        case .completed:
+            AppLog.jobs.info("Job \(jobId.uuidString) completed in \(elapsedMs)ms")
+        case .cancelled:
+            AppLog.jobs.info("Job \(jobId.uuidString) cancelled after \(elapsedMs)ms")
+        case .failed:
+            AppLog.jobs.error("Job \(jobId.uuidString) failed after \(elapsedMs)ms: \(AppLog.truncate(finalError ?? "unknown error"))")
+        case .queued, .running:
+            break
+        }
 
         runningTasks.removeValue(forKey: jobId)
         if let t = runningJobTypes.removeValue(forKey: jobId) {
@@ -171,7 +213,11 @@ public actor JobQueue {
             let priorWrite = inFlightProgressWrites[jobId], repo = jobRepository
             let writeTask = Task {
                 await priorWrite?.value
-                try? await repo.updateProgress(jobId: jobId, status: .running, stageLabel: stage, progress: monotonic, errorMessage: nil)
+                do {
+                    try await repo.updateProgress(jobId: jobId, status: .running, stageLabel: stage, progress: monotonic, errorMessage: nil)
+                } catch {
+                    AppLog.jobs.warning("Failed to persist progress for job \(jobId.uuidString): \(AppLog.truncate(error.localizedDescription))")
+                }
             }
             inFlightProgressWrites[jobId] = writeTask
             await writeTask.value

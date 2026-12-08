@@ -96,6 +96,7 @@ final class CRHoverFlag { var isHovered = false }
 final class AppState {
     private static let appearanceDefaultsKey = "chapreel.ui.appearanceMode"
     private static let sidebarWidthDefaultsKey = "chapreel.ui.leftSidebarWidth.v2"
+    private static let verboseLoggingDefaultsKey = "chapreel.logging.verboseDebug"
     private static let slowerShortcutDefaultsKey = "chapreel.shortcuts.playback.slower"
     private static let fasterShortcutDefaultsKey = "chapreel.shortcuts.playback.faster"
     private static let resetShortcutDefaultsKey = "chapreel.shortcuts.playback.reset"
@@ -137,6 +138,7 @@ final class AppState {
     var analysisViewModel: AnalysisViewModel
     var jobHUDViewModel: JobHUDViewModel
     var selectedSettingsTab: AppSettingsTab = .general
+    var isVerboseLoggingEnabled: Bool
     var playbackShortcuts: PlaybackShortcutBindings {
         didSet {
             guard oldValue != playbackShortcuts else { return }
@@ -185,6 +187,7 @@ final class AppState {
         self.jobQueue = queue
         self.userDefaults = userDefaults
         self.appearanceMode = userDefaults.string(forKey: Self.appearanceDefaultsKey).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        self.isVerboseLoggingEnabled = userDefaults.bool(forKey: Self.verboseLoggingDefaultsKey)
         self.playbackShortcuts = Self.loadPlaybackShortcuts(from: userDefaults)
         self.playerViewModel = PlayerViewModel(engine: LibMPVEngine(renderMode: .embedded), importService: importer, videoRepository: vRepo, analysisRepository: aRepo)
         self.subtitleViewModel = SubtitleViewModel(subtitleRepository: sRepo, jobQueue: queue)
@@ -200,19 +203,49 @@ final class AppState {
     }
 
     static func makeDefault() -> AppState {
+        let envLevel = ProcessInfo.processInfo.environment["CHAPREEL_LOG_LEVEL"].flatMap(AppLogLevel.init(name:))
+        let initialLevel: AppLogLevel = envLevel ?? (UserDefaults.standard.bool(forKey: verboseLoggingDefaultsKey) ? .debug : .info)
+        AppLog.configureFileLogging(minimumLevel: initialLevel)
+        AppLog.app.info("Configured file logging minimumLevel=\(initialLevel.label)")
+
         do {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             return AppState(database: try AppDatabase.onDisk(at: appSupport.appendingPathComponent("ChapReel/chapreel.sqlite").path))
         } catch {
+            AppLog.database.error("Failed to open default database: \(AppLog.truncate(error.localizedDescription))")
             let state = AppState(database: nil); state.databaseError = error.localizedDescription; return state
         }
     }
 
+    var logFileURL: URL { AppLog.defaultLogFileURL }
+
+    func setVerboseLoggingEnabled(_ enabled: Bool) {
+        isVerboseLoggingEnabled = enabled
+        userDefaults.set(enabled, forKey: Self.verboseLoggingDefaultsKey)
+        let level: AppLogLevel = enabled ? .debug : .info
+        AppLog.setFileMinimumLevel(level)
+        AppLog.app.info("Updated file logging minimumLevel=\(level.label)")
+    }
+
+    func revealLogsInFinder() {
+        let logURL = AppLog.defaultLogFileURL
+        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        AppLog.flush()
+        let target = FileManager.default.fileExists(atPath: logURL.path) ? logURL : logURL.deletingLastPathComponent()
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
     func bootstrap() async {
+        AppLog.app.info("Bootstrapping application state")
         applyAppKitAppearance()
-        try? await jobQueue?.recoverInterruptedJobs()
+        do {
+            try await jobQueue?.recoverInterruptedJobs()
+        } catch {
+            AppLog.jobs.error("Failed to recover interrupted jobs during bootstrap: \(AppLog.truncate(error.localizedDescription))")
+        }
         await jobHUDViewModel.loadInitialJobs()
         await refreshLibrary()
+        AppLog.app.info("Bootstrap complete: videos=\(allVideos.count) folders=\(libraryFolders.count)")
     }
 
     func hoverFlag(for key: String) -> CRHoverFlag {
@@ -305,17 +338,24 @@ final class AppState {
     }
 
     func refreshLibraryBadges() async {
-        guard let badgeRepository, let snapshots = try? await badgeRepository.fetchAll() else { return }
-        libraryBadges = snapshots.mapValues(LibraryBadge.init(snapshot:)); rebuildAllDerivedState()
+        guard let badgeRepository else { return }
+        do {
+            let snapshots = try await badgeRepository.fetchAll()
+            libraryBadges = snapshots.mapValues(LibraryBadge.init(snapshot:)); rebuildAllDerivedState()
+        } catch {
+            AppLog.library.warning("Failed to refresh library badges: \(AppLog.truncate(error.localizedDescription))")
+        }
     }
 
     func refreshLibraryBadge(for videoId: UUID) async {
-        guard allVideos.contains(where: { $0.id == videoId }),
-              let badgeRepository,
-              let snapshot = try? await badgeRepository.fetch(videoId: videoId),
-              allVideos.contains(where: { $0.id == videoId })
-        else { return }
-        libraryBadges[videoId] = LibraryBadge(snapshot: snapshot); rebuildAllDerivedState()
+        guard allVideos.contains(where: { $0.id == videoId }), let badgeRepository else { return }
+        do {
+            let snapshot = try await badgeRepository.fetch(videoId: videoId)
+            guard allVideos.contains(where: { $0.id == videoId }) else { return }
+            libraryBadges[videoId] = LibraryBadge(snapshot: snapshot); rebuildAllDerivedState()
+        } catch {
+            AppLog.library.warning("Failed to refresh badge for video \(videoId.uuidString): \(AppLog.truncate(error.localizedDescription))")
+        }
     }
 
     func refreshLibrary(restoringFolderId: UUID? = nil) async {
@@ -325,7 +365,10 @@ final class AppState {
             let snapshot = try await mediaLibraryService.refresh(restoringFolderId: restoringFolderId)
             allVideos = snapshot.videos; libraryFolders = snapshot.folders
             restartDirectoryWatcher()
-        } catch { databaseError = error.localizedDescription }
+        } catch {
+            AppLog.library.error("Library refresh failed: \(AppLog.truncate(error.localizedDescription))")
+            databaseError = error.localizedDescription
+        }
         await refreshLibraryBadges()
     }
 
@@ -360,12 +403,19 @@ final class AppState {
         do {
             let folder = try await mediaLibraryService?.addFolder(url: url)
             await refreshLibrary(restoringFolderId: folder?.id)
-        } catch { databaseError = error.localizedDescription }
+        } catch {
+            AppLog.library.error("Failed to add library folder \(url.lastPathComponent): \(AppLog.truncate(error.localizedDescription))")
+            databaseError = error.localizedDescription
+        }
     }
 
     func removeLibraryFolder(_ folder: LibraryFolder) async {
         if libraryFilter == .folder(folder.id) { libraryFilter = .all }
-        do { try await mediaLibraryService?.removeFolder(id: folder.id); await refreshLibrary() } catch { databaseError = error.localizedDescription }
+        do { try await mediaLibraryService?.removeFolder(id: folder.id); await refreshLibrary() }
+        catch {
+            AppLog.library.error("Failed to remove library folder \(folder.displayName): \(AppLog.truncate(error.localizedDescription))")
+            databaseError = error.localizedDescription
+        }
     }
 
     func toggleFavorite(_ video: VideoItem) async {
@@ -377,7 +427,10 @@ final class AppState {
             if let idx = playlist.firstIndex(where: { $0.id == video.id }) { playlist[idx].isFavorite = newValue }
             if selectedVideo?.id == video.id { selectedVideo?.isFavorite = newValue }
             rebuildAllDerivedState()
-        } catch { databaseError = error.localizedDescription }
+        } catch {
+            AppLog.library.error("Failed to toggle favorite for video \(video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
+            databaseError = error.localizedDescription
+        }
     }
 
     private func restartDirectoryWatcher() {
@@ -510,14 +563,23 @@ final class AppState {
         guard !urls.isEmpty, let importService else { return }
         do {
             let imported = try await importService.importURLs(urls)
-            guard !imported.isEmpty else { playerViewModel.errorMessage = "所选内容中未找到支持的视频文件（MP4/MKV/MOV/AVI/WebM）。"; return }
+            guard !imported.isEmpty else {
+                AppLog.library.warning("Import produced no supported videos from \(urls.count) selected item(s)")
+                playerViewModel.errorMessage = "所选内容中未找到支持的视频文件（MP4/MKV/MOV/AVI/WebM）。"
+                return
+            }
+            AppLog.library.info("Imported \(imported.count) video(s) from \(urls.count) selected URL(s)")
             if imported.count > 1 { playlist = imported } else if let first = imported.first, !playlist.contains(where: { $0.id == first.id }) { playlist.append(first) }
             await refreshLibrary()
             if let first = imported.first { await selectVideo(first) }
-        } catch { playerViewModel.errorMessage = "导入视频失败：\(error.localizedDescription)" }
+        } catch {
+            AppLog.library.error("Failed to import videos: \(AppLog.truncate(error.localizedDescription))")
+            playerViewModel.errorMessage = "导入视频失败：\(error.localizedDescription)"
+        }
     }
 
     func selectVideo(_ video: VideoItem) async {
+        AppLog.app.info("Selecting video id=\(video.id.uuidString) title=\(AppLog.truncate(video.title, limit: 80))")
         selectionGeneration += 1; let gen = selectionGeneration; selectedVideo = video
         await playerViewModel.open(video: video); guard gen == selectionGeneration else { return }
         await subtitleViewModel.loadSubtitles(for: video); guard gen == selectionGeneration else { return }
@@ -529,7 +591,11 @@ final class AppState {
     }
 
     func startTranscription(for video: VideoItem, forceRegenerate: Bool = false) async {
-        guard let url = importService?.resolveURL(for: video) else { subtitleViewModel.showError("找不到视频文件：\(video.filePath)"); return }
+        guard let url = importService?.resolveURL(for: video) else {
+            AppLog.asr.warning("Cannot start transcription; video file missing for id=\(video.id.uuidString)")
+            subtitleViewModel.showError("找不到视频文件：\(video.filePath)")
+            return
+        }
         await subtitleViewModel.generateSubtitles(for: video, videoURL: url, forceRegenerate: forceRegenerate); await refreshLibraryBadge(for: video.id)
     }
 
@@ -573,7 +639,10 @@ final class AppState {
         guard job.jobType == .asr,
               let video = try? await videoRepository?.fetch(id: job.videoId),
               !video.isRemoved,
-              let url = importService?.resolveURL(for: video) else { return }
+              let url = importService?.resolveURL(for: video) else {
+            AppLog.jobs.warning("Cannot retry job \(job.id.uuidString): video unavailable or missing")
+            return
+        }
         await subtitleViewModel.retryJob(job, video: video, videoURL: url)
         await refreshLibraryBadge(for: video.id)
     }
@@ -606,6 +675,7 @@ final class AppState {
     }
 
     func removeVideoFromLibrary(_ video: VideoItem) async {
+        AppLog.library.info("Removing video from library id=\(video.id.uuidString) title=\(AppLog.truncate(video.title, limit: 80))")
         analysisViewModel.cancelAll(for: video.id)
         if selectedVideo?.id == video.id {
             selectionGeneration += 1; selectedVideo = nil
@@ -614,7 +684,11 @@ final class AppState {
         if selectedLibraryVideoId == video.id { selectedLibraryVideoId = nil }
         playlist.removeAll { $0.id == video.id }; allVideos.removeAll { $0.id == video.id }; libraryBadges.removeValue(forKey: video.id)
         rebuildAllDerivedState()
-        try? await videoRepository?.setRemoved(videoId: video.id, isRemoved: true)
+        do {
+            try await videoRepository?.setRemoved(videoId: video.id, isRemoved: true)
+        } catch {
+            AppLog.library.warning("Failed to mark video removed \(video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
+        }
         if let jobs = try? await jobQueue?.listJobs(videoId: video.id) {
             for job in jobs where job.status == .queued || job.status == .running {
                 await jobQueue?.cancel(jobId: job.id)
@@ -626,7 +700,12 @@ final class AppState {
         NSWorkspace.shared.activateFileViewerSelecting([importService?.resolveURL(for: video) ?? URL(fileURLWithPath: video.filePath)])
     }
 
-    func handleAppWillTerminateSync() { shortcutMonitor.stop(); directoryWatcher.stop(); playerViewModel.persistProgressSynchronously() }
+    func handleAppWillTerminateSync() {
+        shortcutMonitor.stop()
+        directoryWatcher.stop()
+        playerViewModel.persistProgressSynchronously()
+        AppLog.flush()
+    }
 
     private func wireCallbacks() {
         playerViewModel.onPositionChanged = { [weak self] pos in self?.subtitleViewModel.updatePlaybackPosition(ms: pos); self?.analysisViewModel.updatePlaybackPosition(ms: pos) }

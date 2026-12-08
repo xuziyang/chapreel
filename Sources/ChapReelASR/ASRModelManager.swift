@@ -1,3 +1,4 @@
+import ChapReelCore
 import Foundation
 
 /// Runtime availability and model cache inspection for local ASR execution.
@@ -61,7 +62,7 @@ public final class ASRModelManager: Sendable {
     }
 
     public func detectRuntimes() -> ASRRuntimeStatus {
-        ASRRuntimeStatus(
+        let status = ASRRuntimeStatus(
             whisperKitCLIPath: locateWhisperKitCLI(),
             whisperCppPath: locateExecutable(explicit: explicitWhisperCppPath, candidates: [
                 "/opt/homebrew/bin/whisper-cli",
@@ -73,12 +74,15 @@ public final class ASRModelManager: Sendable {
             cacheDirectory: cacheDirectory,
             cacheSizeBytes: computeDirectorySize(cacheDirectory)
         )
+        AppLog.asr.debug("Detected ASR runtimes: whisperkit=\(status.whisperKitCLIPath != nil) ffmpeg=\(status.ffmpegPath != nil) recommended=\(status.recommendedPreset.rawValue) cacheBytes=\(status.cacheSizeBytes)")
+        return status
     }
 
     public func clearModelCache() throws {
         guard FileManager.default.fileExists(atPath: cacheDirectory.path) else { return }
         try FileManager.default.removeItem(at: cacheDirectory)
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        AppLog.asr.info("Cleared WhisperKit model cache")
     }
 
     private func locateExecutable(explicit: String?, candidates: [String]) -> String? {

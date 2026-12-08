@@ -1,3 +1,4 @@
+import ChapReelCore
 import Foundation
 import GRDB
 
@@ -7,7 +8,14 @@ public final class AppDatabase: Sendable {
 
     public init(_ dbWriter: any DatabaseWriter) throws {
         self.dbWriter = dbWriter
-        try Self.migrator.migrate(dbWriter)
+        let start = ContinuousClock.now
+        do {
+            try Self.migrator.migrate(dbWriter)
+            AppLog.database.debug("Database migrations verified in \(AppLog.elapsedMs(since: start))ms")
+        } catch {
+            AppLog.database.error("Database migration failed: \(AppLog.truncate(error.localizedDescription))")
+            throw error
+        }
     }
 
     private static func makeConfiguration() -> Configuration {
@@ -21,12 +29,20 @@ public final class AppDatabase: Sendable {
     /// Opens or creates a persistent WAL-mode SQLite database on disk.
     public static func onDisk(at path: String) throws -> AppDatabase {
         let url = URL(fileURLWithPath: path)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        return try AppDatabase(try DatabasePool(path: path, configuration: makeConfiguration()))
+        AppLog.database.info("Opening SQLite database at \(url.lastPathComponent)")
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let pool = try DatabasePool(path: path, configuration: makeConfiguration())
+            return try AppDatabase(pool)
+        } catch {
+            AppLog.database.error("Failed to open SQLite database (\(url.lastPathComponent)): \(AppLog.truncate(error.localizedDescription))")
+            throw error
+        }
     }
 
     /// Creates an isolated in-memory SQLite database for tests and previews.
     public static func inMemory() throws -> AppDatabase {
+        AppLog.database.debug("Opening in-memory SQLite database")
         return try AppDatabase(try DatabaseQueue(configuration: makeConfiguration()))
     }
 
