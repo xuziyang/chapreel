@@ -252,14 +252,39 @@ struct CRChapterTimeline: View {
                 if let hf = analysisVM.scrubHoverFraction, playerVM.playbackState.durationMs > 0 {
                     let ms = Int64(Double(durMs) * hf)
                     let label = analysisVM.scrubHoverChapter.map { "\(TimestampFormatter.formatDisplay(ms)) · 第\(analysisVM.displayNumber(for: $0))章 \($0.title)" } ?? TimestampFormatter.formatDisplay(ms)
-                    Text(label).font(CRFont.monoSmall).foregroundStyle(CRTheme.textPrimary).lineLimit(1).padding(.horizontal, 7).padding(.vertical, 3)
-                        .crSurface(fill: CRTheme.card, radius: 5).position(x: min(max(65, w * hf), max(65, w - 65)), y: -14).allowsHitTesting(false)
+                    VStack(spacing: 5) {
+                        if let frame = playerVM.hoverPreviewImage {
+                            Image(nsImage: frame).resizable().aspectRatio(contentMode: .fill)
+                                .frame(width: 148, height: 83).clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                        } else {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous).fill(CRTheme.card)
+                                Image(systemName: "photo").font(.system(size: 18)).foregroundStyle(CRTheme.textTertiary)
+                            }.frame(width: 148, height: 83)
+                        }
+                        Text(label).font(CRFont.monoSmall).foregroundStyle(CRTheme.textPrimary).lineLimit(1)
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .crSurface(fill: CRTheme.card, radius: 5)
+                    }
+                    .position(x: min(max(82, w * hf), max(82, w - 82)), y: -62).allowsHitTesting(false)
                 }
             }
             .frame(height: 16).contentShape(Rectangle())
-            .onContinuousHover { if case .active(let loc) = $0 { analysisVM.updateHoverPosition(fraction: min(1.0, max(0.0, loc.x / w)), durationMs: playerVM.playbackState.durationMs) } else { analysisVM.updateHoverPosition(fraction: nil, durationMs: playerVM.playbackState.durationMs) } }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    let f = min(1.0, max(0.0, loc.x / w))
+                    analysisVM.updateHoverPosition(fraction: f, durationMs: playerVM.playbackState.durationMs)
+                    playerVM.requestHoverFramePreview(atMs: Int64(Double(durMs) * f))
+                default:
+                    analysisVM.updateHoverPosition(fraction: nil, durationMs: playerVM.playbackState.durationMs)
+                    playerVM.clearHoverFramePreview()
+                }
+            }
             .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { val in guard playerVM.playbackState.durationMs > 0 else { return }; let f = min(1.0, max(0.0, val.location.x / w)); playerVM.isScrubbing = true; playerVM.scrubPositionMs = Int64(Double(playerVM.playbackState.durationMs) * f); analysisVM.updateHoverPosition(fraction: f, durationMs: playerVM.playbackState.durationMs) }
+                .onChanged { val in guard playerVM.playbackState.durationMs > 0 else { return }; let f = min(1.0, max(0.0, val.location.x / w)); playerVM.isScrubbing = true; playerVM.scrubPositionMs = Int64(Double(playerVM.playbackState.durationMs) * f); analysisVM.updateHoverPosition(fraction: f, durationMs: playerVM.playbackState.durationMs); playerVM.requestHoverFramePreview(atMs: Int64(Double(durMs) * f)) }
                 .onEnded { val in guard playerVM.playbackState.durationMs > 0 else { playerVM.isScrubbing = false; return }; let target = Int64(Double(playerVM.playbackState.durationMs) * min(1.0, max(0.0, val.location.x / w))); playerVM.isScrubbing = false; Task { await playerVM.seek(toMs: target) } })
         }.frame(height: 16)
             .accessibilityElement(children: .ignore)

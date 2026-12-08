@@ -153,6 +153,19 @@
 - 在字幕检查器新增直连大模型的「校准字幕」功能（`VideoAnalysisPipeline.calibrateSubtitles` + `SubtitleRepository.updateCuesText` 批量原子落库），保留原有时间戳与编辑状态标记，且完全独立于后台转录任务队列。
 - 设置页新增「上下文窗口」(tokens) 配置项（`LLMConfiguration.contextWindowTokens`）：设置后智能章节划分的转录分块预算按 `tokens × 75%` 缩放（上限 400 万字符），长上下文模型可单次调用完成划章并跳过 Map/Reduce 合并；留空则维持本地 20k / 云端 48k 默认分块。
 
+### 第二阶段（进行中）：统一应用日志与诊断支持
+- 在 `ChapReelCore` 新增零外部依赖的 `AppLogger` / `AppLog` 日志子系统：按模块划分类别（`app` / `database` / `library` / `player` / `asr` / `ai` / `jobs` / `subtitles`），同时接入 Apple 统一日志（`os.Logger`，subsystem `com.chapreel`）与 `ChapReelApp` 启用的 `0600` 权限滚动日志文件（`~/Library/Logs/ChapReel/chapreel.log`，单文件上限 5 MB、保留 3 份备份），支持 `CHAPREEL_LOG_LEVEL` 环境变量覆盖与退出刷盘。
+- 在数据库迁移、后台任务队列、`libmpv`/OpenGL 渲染上下文、媒体库扫描/目录监听、FFmpeg/WhisperKit 转录管线、HTTP/SSE/LLM 分析管线及本地凭据操作中添加关键生命周期、耗时与错误日志；严格脱敏，不记录 API Key、完整提示词/字幕正文或高频播放帧/时间回调。
+- 设置「通用」新增「诊断日志」卡片，支持开关详细调试日志（`DEBUG`）并在 Finder 中直达日志目录。
+
+### 第二阶段（进行中）：智能章节划分自定义提示词- `VideoAnalysisPipeline.generateChapters` 新增 `customInstructions` 参数：经 `customInstructionBlock` 包装（去空白、上限 2000 字符、声明 JSON schema 与 `cue_seq` 锚定规则优先）后注入单次划分、多段 Map 与 Reduce 合并的全部提示词。
+- 章节面板新增「提示词」入口与可选输入卡片（`AnalysisViewModel.chapterPromptDraft`，持久化到 UserDefaults，跨启动保留）；输入区改用 200pt 起步的 `TextEditor`，内容超出即可上下滚动，空内容时叠加占位示例文本；划分请求时自动修剪并随 `PendingConsentAction.chapters` 透传，清空后恢复默认行为。
+- 取消章节数量限制：单次划分不再要求 3–12 章、Map 段不再限制 2–5 个转折、Reduce 不再合并到 4–14 章，`shouldSkipChapterReduce` 数量闸门（1...14）移除——章节数完全由内容密度决定，Reduce 仅在接缝碰撞或重复标题时触发。
+
+### 第二阶段（进行中）：LLM 请求超时与进度条画面预览
+- `LLMProviderFactory` 按端点类型注入空闲超时（`HTTPProviderSupport.defaultTimeoutInterval`）：本地推理 600 秒、云端 300 秒（此前所有请求统一 120 秒），避免大上下文单次划章/总结在非流式静默期触发 `URLError.timedOut`；Provider 的 `timeoutInterval` 参数化不变，测试断言工厂产出的请求携带端点匹配的超时值。
+- 进度条悬停/拖动预览显示对应时间点的画面（`PlayerViewModel.requestHoverFramePreview`）：基于 `AVAssetImageGenerator` 的小尺寸内存取帧（320×180、±1s 容差命中最近关键帧），10 秒粒度分桶缓存（上限 48 帧后整清）、80ms 防抖 + 单飞行中任务取消，指针移出或换桶即作废旧请求；预览卡片为 148×83 画面 + 时间戳/章节标题，取帧完成前显示占位图。
+
 ---
 
 ## 二、未完成事项
