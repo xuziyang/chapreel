@@ -8,6 +8,7 @@ private actor MockHTTPTransport: HTTPTransport {
         let url: URL?
         let headers: [String: String]
         let bodyString: String?
+        let timeoutInterval: TimeInterval?
     }
 
     private(set) var requests: [RecordedRequest] = []
@@ -23,13 +24,23 @@ private actor MockHTTPTransport: HTTPTransport {
         streamLinesQueue.append((statusCode, lines))
     }
 
+    private func record(_ request: URLRequest) -> RecordedRequest {
+        RecordedRequest(
+            url: request.url,
+            headers: request.allHTTPHeaderFields ?? [:],
+            bodyString: request.httpBody.flatMap { String(data: $0, encoding: .utf8) },
+            timeoutInterval: request.timeoutInterval
+        )
+    }
+
     func data(for request: URLRequest) async throws -> HTTPResponseData {
         let bodyString = request.httpBody.flatMap { String(data: $0, encoding: .utf8) }
         requests.append(
             RecordedRequest(
                 url: request.url,
                 headers: request.allHTTPHeaderFields ?? [:],
-                bodyString: bodyString
+                bodyString: bodyString,
+                timeoutInterval: request.timeoutInterval
             )
         )
         guard !nextResponses.isEmpty else {
@@ -39,14 +50,7 @@ private actor MockHTTPTransport: HTTPTransport {
     }
 
     func lineStream(for request: URLRequest) async throws -> (Int, AsyncThrowingStream<String, Error>) {
-        let bodyString = request.httpBody.flatMap { String(data: $0, encoding: .utf8) }
-        requests.append(
-            RecordedRequest(
-                url: request.url,
-                headers: request.allHTTPHeaderFields ?? [:],
-                bodyString: bodyString
-            )
-        )
+        requests.append(record(request))
         let entry = streamLinesQueue.isEmpty ? (200, []) : streamLinesQueue.removeFirst()
         let lines = entry.1
         let stream = AsyncThrowingStream<String, Error> { continuation in
@@ -105,6 +109,32 @@ struct LLMProvidersTests {
                 LLMRequest(userPrompt: "Hi", model: "gpt-4o-mini")
             )
         }
+    }
+
+    @Test("LLMProviderFactory sets endpoint-aware idle timeouts (local 600s, cloud 300s)")
+    func factoryTimeoutsMatchEndpointClass() async throws {
+        let transport = MockHTTPTransport()
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: ["choices": [["message": ["content": "{\"ok\":true}"]]]]
+        )
+        try await transport.enqueueDataResponse(
+            statusCode: 200,
+            jsonObject: ["choices": [["message": ["content": "{\"ok\":true}"]]]]
+        )
+
+        let localProvider = LLMProviderFactory.makeProvider(
+            configuration: .ollamaDefault, apiKey: nil, transport: transport)
+        _ = try await localProvider.complete(LLMRequest(userPrompt: "Hi", model: "qwen2.5:14b"))
+
+        let cloudProvider = LLMProviderFactory.makeProvider(
+            configuration: .openAIDefault, apiKey: "test-key", transport: transport)
+        _ = try await cloudProvider.complete(LLMRequest(userPrompt: "Hi", model: "gpt-4o-mini"))
+
+        let recorded = await transport.requests
+        #expect(recorded.count == 2)
+        #expect(recorded[0].timeoutInterval == 600) // Local inference: generous headroom.
+        #expect(recorded[1].timeoutInterval == 300) // Cloud: still above the old flat 120s.
     }
 
     @Test("OpenAICompatibleProvider streams SSE deltas and parses API error envelopes")

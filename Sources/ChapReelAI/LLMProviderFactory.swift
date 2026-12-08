@@ -22,18 +22,23 @@ public enum LLMProviderFactory {
         apiKey: String?,
         transport: any HTTPTransport = URLSessionHTTPTransport()
     ) -> any LLMProvider {
+        // Non-streaming completions stay silent until the whole response is generated,
+        // so the idle timeout needs generous headroom — more so for slow local inference.
+        let timeoutInterval = HTTPProviderSupport.defaultTimeoutInterval(isLocalEndpoint: configuration.isLocalEndpoint)
         switch configuration.kind {
         case .openAICompatible, .ollama:
             return OpenAICompatibleProvider(
                 configuration: configuration,
                 apiKey: apiKey,
-                transport: transport
+                transport: transport,
+                timeoutInterval: timeoutInterval
             )
         case .anthropic:
             return AnthropicProvider(
                 configuration: configuration,
                 apiKey: apiKey,
-                transport: transport
+                transport: transport,
+                timeoutInterval: timeoutInterval
             )
         }
     }

@@ -60,7 +60,7 @@ private struct AnalysisRunKey: Hashable {
 
 private enum PendingConsentAction {
     case summary(VideoItem, [SubtitleCue], String)
-    case chapters(VideoItem, [SubtitleCue], String)
+    case chapters(VideoItem, [SubtitleCue], String, String)
     case chapterSummary(VideoItem, UUID?, [SubtitleCue], String, [Chapter])
     case qa(VideoItem, String, [SubtitleCue], String, Int64?, [Chapter])
     case calibrateSubtitles(VideoItem, [SubtitleCue], String)
@@ -82,6 +82,7 @@ private enum PendingConsentAction {
 final class AnalysisViewModel {
     private static let configDefaultsKey = "chapreel.llm.configuration"
     private static let consentedHostsDefaultsKey = "chapreel.llm.cloudConsentedHosts"
+    private static let chapterPromptDefaultsKey = "chapreel.chapters.prompt"
 
     var summary: VideoSummary?
     var chapters: [Chapter] = []
@@ -123,6 +124,10 @@ final class AnalysisViewModel {
     var editChapterSummary: String = ""
     var editChapterStartTimeText: String = ""
 
+    /// Custom chaptering prompt appended to every chapter-generation pass; persisted across launches.
+    var chapterPromptDraft: String
+    var isChapterPromptEditorVisible: Bool = false
+
     var onChaptersChanged: (([Chapter]) -> Void)?
     var onAnalysisPersisted: ((UUID) -> Void)?
     var onSubtitlesCalibrated: ((UUID) -> Void)?
@@ -161,6 +166,7 @@ final class AnalysisViewModel {
         self.llmConfig = loadedConfig
         self.baseURLText = loadedConfig.baseURL.absoluteString
         self.consentedCloudHosts = Set(userDefaults.stringArray(forKey: Self.consentedHostsDefaultsKey) ?? [])
+        self.chapterPromptDraft = userDefaults.string(forKey: Self.chapterPromptDefaultsKey) ?? ""
         Task { await refreshAPIKeyState() }
     }
 
@@ -222,6 +228,7 @@ final class AnalysisViewModel {
             onChaptersChanged?(chapters)
             updatePlaybackPosition(ms: lastPositionMs)
         } catch {
+            AppLog.ai.error("Failed to load analysis for video \(video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             let message = "加载 AI 分析结果失败：\(error.localizedDescription)"
             showError(message, in: .summary)
             showError(message, in: .chapters)
@@ -278,6 +285,7 @@ final class AnalysisViewModel {
             hasStoredAPIKey = !(stored?.isEmpty ?? true)
             apiKeyInput = stored ?? ""
         } catch {
+            AppLog.ai.error("Failed to read API secret for account=\(account): \(AppLog.truncate(error.localizedDescription))")
             hasStoredAPIKey = false
         }
     }
@@ -313,8 +321,10 @@ final class AnalysisViewModel {
                 hasStoredAPIKey = true
             }
             showConnectionTestMessage("配置已保存（API Key 已保存在本地受限权限文件中）。", autoDismissAfter: .seconds(3.5))
+            AppLog.ai.info("Saved LLM configuration kind=\(llmConfig.kind.rawValue) host=\(parsed.host ?? "unknown") model=\(trimmedModel) hasAPIKey=\(hasStoredAPIKey)")
             return true
         } catch {
+            AppLog.ai.error("Failed to save API secret for account=\(account): \(AppLog.truncate(error.localizedDescription))")
             showConnectionTestMessage("保存本地凭据失败：\(error.localizedDescription)")
             return false
         }
@@ -324,6 +334,7 @@ final class AnalysisViewModel {
         guard await saveLLMConfiguration() else { return }
         isTestingConnection = true
         showConnectionTestMessage("正在测试模型连接...")
+        AppLog.ai.info("Testing LLM connection kind=\(llmConfig.kind.rawValue) host=\(llmConfig.baseURL.host ?? "unknown") model=\(llmConfig.modelName)")
         defer { isTestingConnection = false }
         do {
             let provider = try await LLMProviderFactory.makeProvider(configuration: llmConfig, secretStore: secretStore, transport: transport)
@@ -331,8 +342,10 @@ final class AnalysisViewModel {
                 systemPrompt: "Reply with OK.", userPrompt: "ping", model: llmConfig.modelName,
                 temperature: 0, maxTokens: 16, responseJSONObject: false
             ))
+            AppLog.ai.info("LLM connection test succeeded kind=\(llmConfig.kind.rawValue) model=\(llmConfig.modelName)")
             showConnectionTestMessage("连接成功：\(reply.prefix(80))", autoDismissAfter: .seconds(5))
         } catch {
+            AppLog.ai.error("LLM connection test failed: \(AppLog.truncate(error.localizedDescription))")
             showConnectionTestMessage("连接失败：\(error.localizedDescription)")
         }
     }
@@ -344,7 +357,13 @@ final class AnalysisViewModel {
 
     func requestChapterGeneration(for video: VideoItem, cues: [SubtitleCue], language: String) async {
         guard validateTranscript(cues, in: .chapters) else { return }
-        await gateOrExecute(.chapters(video, cues, language))
+        let instructions = chapterPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        chapterPromptDraft = instructions
+        userDefaults.set(instructions, forKey: Self.chapterPromptDefaultsKey)
+        if !instructions.isEmpty {
+            AppLog.ai.info("Chapter generation requested with custom instructions chars=\(instructions.count)")
+        }
+        await gateOrExecute(.chapters(video, cues, language, instructions))
     }
 
     func requestChapterSummary(for video: VideoItem, chapterId: UUID?, cues: [SubtitleCue], language: String) async {
@@ -404,10 +423,13 @@ final class AnalysisViewModel {
             references = (try? await referenceRepository.fetch(videoId: video.id)) ?? references
         }
         if savedCount > 0 && allErrors.isEmpty {
+            AppLog.ai.info("Imported \(savedCount) reference file(s) for video \(video.id.uuidString)")
             showNotice("已添加 \(savedCount) 份参考资料", in: .references)
         } else if savedCount > 0 {
+            AppLog.ai.warning("Imported \(savedCount) reference file(s) with errors for video \(video.id.uuidString): \(AppLog.truncate(allErrors.first ?? ""))")
             showError("已添加 \(savedCount) 份，部分失败：\(allErrors.first ?? "")", in: .references)
         } else if let firstError = allErrors.first {
+            AppLog.ai.error("Reference file import failed for video \(video.id.uuidString): \(AppLog.truncate(firstError))")
             showError(firstError, in: .references)
         }
     }
@@ -429,8 +451,10 @@ final class AnalysisViewModel {
                 references = (try? await referenceRepository.fetch(videoId: video.id)) ?? references
                 referenceURLDraft = ""
             }
+            AppLog.ai.info("Added webpage reference for video \(video.id.uuidString) chars=\(material.extractedText.count)")
             showNotice("已添加网页资料：\(material.title)", in: .references)
         } catch {
+            AppLog.ai.error("Failed to add reference URL for video \(video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError(error.localizedDescription, in: .references)
         }
     }
@@ -440,8 +464,10 @@ final class AnalysisViewModel {
         do {
             try await referenceRepository.delete(id: material.id)
             references.removeAll { $0.id == material.id }
+            AppLog.ai.info("Deleted reference material id=\(material.id.uuidString)")
             showNotice("已移除参考资料", in: .references)
         } catch {
+            AppLog.ai.error("Failed to delete reference material id=\(material.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError("移除参考资料失败：\(error.localizedDescription)", in: .references)
         }
     }
@@ -503,6 +529,9 @@ final class AnalysisViewModel {
     }
 
     func confirmCloudConsent() async {
+        if let purpose = pendingConsentPurpose {
+            AppLog.ai.info("Cloud LLM consent granted purpose=\(String(describing: purpose)) host=\(llmConfig.baseURL.host ?? "unknown") remember=\(rememberCloudConsent)")
+        }
         if rememberCloudConsent { setCloudConsentRemembered(true) }
         let action = pendingAction
         cancelCloudConsent()
@@ -510,6 +539,9 @@ final class AnalysisViewModel {
     }
 
     func cancelCloudConsent() {
+        if let purpose = pendingConsentPurpose {
+            AppLog.ai.info("Cloud LLM consent cancelled purpose=\(String(describing: purpose)) host=\(llmConfig.baseURL.host ?? "unknown")")
+        }
         isCloudConsentSheetPresented = false
         pendingConsentPurpose = nil
         pendingAction = nil
@@ -551,13 +583,13 @@ final class AnalysisViewModel {
                     self.onAnalysisPersisted?(v.id)
                 }
             )
-        case .chapters(let v, let c, let l):
+        case .chapters(let v, let c, let l, let instructions):
             await runDirectAnalysis(
                 operation: .chapters,
                 video: v,
                 initialStage: "正在分析字幕划分章节...",
                 work: { pipeline, refs, progress in
-                    try await pipeline.generateChapters(video: v, cues: c, language: l, references: refs, onProgress: progress)
+                    try await pipeline.generateChapters(video: v, cues: c, language: l, references: refs, customInstructions: instructions, onProgress: progress)
                 },
                 onSuccess: { generated in
                     if self.currentVideoId == v.id {
@@ -670,6 +702,7 @@ final class AnalysisViewModel {
         let runId = UUID()
         activeRunIds[key] = runId
         runStates[key] = AnalysisRunState(isRunning: true, stageLabel: initialStage, progress: initialProgress)
+        AppLog.ai.info("Starting direct analysis op=\(String(describing: operation)) video=\(video.id.uuidString) refs=\(refsSnapshot.count) model=\(config.modelName)")
 
         let reportProgress: @Sendable (Double, String) -> Void = { [weak self] progress, stage in
             let target = self
@@ -693,9 +726,15 @@ final class AnalysisViewModel {
                 try Task.checkCancellation()
                 guard let self, self.activeRunIds[key] == runId else { return }
                 self.clearRunState(for: key)
+                AppLog.ai.info("Completed direct analysis op=\(String(describing: operation)) video=\(video.id.uuidString)")
                 onSuccess(result)
             } catch {
                 let isCancelled = error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
+                if isCancelled {
+                    AppLog.ai.info("Cancelled direct analysis op=\(String(describing: operation)) video=\(video.id.uuidString)")
+                } else {
+                    AppLog.ai.error("Direct analysis failed op=\(String(describing: operation)) video=\(video.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
+                }
                 guard let self, self.activeRunIds[key] == runId else { return }
                 self.clearRunState(for: key)
                 if let onEndedWithoutSuccess {
@@ -790,6 +829,7 @@ final class AnalysisViewModel {
             cancelEditChapter()
             await reloadChapters(videoId: video.id, effectiveDurationMs: effectiveDuration)
         } catch {
+            AppLog.ai.error("Failed to save chapter edit id=\(chapter.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError("保存章节失败：\(error.localizedDescription)", in: .chapters)
         }
     }
@@ -801,6 +841,7 @@ final class AnalysisViewModel {
             if editingChapterId == chapter.id { cancelEditChapter() }
             await reloadChapters(videoId: video.id, effectiveDurationMs: max(video.durationMs, durationMs))
         } catch {
+            AppLog.ai.error("Failed to delete chapter id=\(chapter.id.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError("删除章节失败：\(error.localizedDescription)", in: .chapters)
         }
     }
@@ -821,6 +862,7 @@ final class AnalysisViewModel {
             onChaptersChanged?(fetched)
             updatePlaybackPosition(ms: lastPositionMs)
         } catch {
+            AppLog.ai.error("Failed to reload chapters for video \(videoId.uuidString): \(AppLog.truncate(error.localizedDescription))")
             showError("刷新章节失败：\(error.localizedDescription)", in: .chapters)
         }
     }
@@ -843,8 +885,10 @@ final class AnalysisViewModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try markdown.write(to: url, atomically: true, encoding: .utf8)
+            AppLog.ai.info("Exported Markdown summary file=\(url.lastPathComponent)")
             showNotice("已导出：\(url.lastPathComponent)", in: .summary)
         } catch {
+            AppLog.ai.error("Failed to export Markdown summary: \(AppLog.truncate(error.localizedDescription))")
             showError("导出 Markdown 失败：\(error.localizedDescription)", in: .summary)
         }
     }

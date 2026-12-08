@@ -523,11 +523,54 @@ private struct CRChaptersTab: View {
                 if analysisVM.chaptersState.isRunning {
                     Button("取消") { analysisVM.cancel(.chapters) }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
                 } else {
+                    if !analysisVM.isChapterPromptEditorVisible {
+                        Button {
+                            analysisVM.isChapterPromptEditorVisible = true
+                        } label: {
+                            Label("提示词", systemImage: analysisVM.chapterPromptDraft.isEmpty ? "text.badge.plus" : "text.badge.star")
+                                .labelStyle(.titleAndIcon).font(CRFont.bodySmall)
+                        }.buttonStyle(CRSecondaryButtonStyle(height: CRTheme.controlHeight))
+                            .help(analysisVM.chapterPromptDraft.isEmpty ? "添加自定义划分提示词（可选）" : "编辑自定义划分提示词")
+                            .accessibilityLabel("自定义划分提示词")
+                    }
                     Button(analysisVM.chapters.isEmpty ? "智能章节划分" : "重新划分") {
                         guard let video = playerVM.currentVideo else { return }
                         Task { await analysisVM.requestChapterGeneration(for: video, cues: subtitleVM.cues, language: subtitleVM.activeTrack?.language ?? subtitleVM.selectedLanguage) }
                     }.buttonStyle(CRPrimaryButtonStyle(height: CRTheme.controlHeight)).disabled(playerVM.currentVideo == nil || subtitleVM.cues.isEmpty)
                 }
+            }
+            if analysisVM.isChapterPromptEditorVisible {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("划分提示词（可选）").font(CRFont.bodySmallMedium).foregroundStyle(CRTheme.textSecondary)
+                        Spacer()
+                        Button {
+                            analysisVM.chapterPromptDraft = ""
+                            analysisVM.isChapterPromptEditorVisible = false
+                        } label: {
+                            Text("清除").font(CRFont.bodySmall)
+                        }.buttonStyle(CRSecondaryButtonStyle(height: 20)).help("清空并收起提示词输入框")
+                        Button {
+                            analysisVM.isChapterPromptEditorVisible = false
+                        } label: {
+                            Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(CRTheme.textTertiary)
+                        }.buttonStyle(.plain).help("收起提示词输入框（内容保留）").accessibilityLabel("收起提示词输入框")
+                    }
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $analysisVM.chapterPromptDraft)
+                            .font(CRFont.bodySmall)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 200)
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                        if analysisVM.chapterPromptDraft.isEmpty {
+                            Text("例如：按技术主题划分，标题使用英文；开头的产品介绍单独成章；结尾的 Q&A 环节合并为一章…")
+                                .font(CRFont.bodySmall).foregroundStyle(CRTheme.textTertiary)
+                                .padding(.horizontal, 8).padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }.crSurface(fill: CRTheme.inset, radius: 5)
+                    Text("提示词会附加到每次划分请求；章节时间戳仍以字幕为准。").font(CRFont.bodySmall).foregroundStyle(CRTheme.textTertiary)
+                }.crCard(padding: 10)
             }
             if analysisVM.chaptersState.isRunning || analysisVM.chapterSummaryState.isRunning {
                 let state = analysisVM.chaptersState.isRunning ? analysisVM.chaptersState : analysisVM.chapterSummaryState

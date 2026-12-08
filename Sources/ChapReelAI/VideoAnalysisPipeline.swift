@@ -52,10 +52,12 @@ public actor VideoAnalysisPipeline {
     /// Generates and persists a `VideoSummary` with timestamp-grounded key takeaways.
     public func generateSummary(video: VideoItem, cues: [SubtitleCue], language: String, references: [ReferenceMaterial] = [], onProgress: @escaping @Sendable (Double, String) -> Void = { _, _ in }) async throws -> VideoSummary {
         guard !cues.isEmpty else { throw LLMError.emptyTranscript }
+        let start = ContinuousClock.now
         let sortedCues = cues.sortedByTimeline(), cueBySeq = Self.buildCueMap(sortedCues)
         let durationMs = resolveDurationMs(video: video, cues: sortedCues), lang = Self.languageInstruction(for: language)
         let chunks = TranscriptChunker.chunk(cues: sortedCues, maxCharactersPerChunk: maxCharactersPerChunk, overlapCueCount: 2)
         let refContext = ReferenceContextBuilder.buildContext(from: references, query: nil, maxCharacters: referenceMaxCharacters)
+        AppLog.ai.info("Starting summary generation video=\(video.id.uuidString) cues=\(sortedCues.count) chunks=\(chunks.count) refs=\(references.count) model=\(modelName)")
         onProgress(0.08, "Preparing transcript for summary...")
 
         let payload: SummaryJSON
@@ -92,14 +94,18 @@ public actor VideoAnalysisPipeline {
         onProgress(0.92, "Saving summary...")
         try await analysisRepository.saveSummary(summary)
         onProgress(1.0, "Summary ready")
+        AppLog.ai.info("Summary generation completed video=\(video.id.uuidString) points=\(points.count) elapsedMs=\(AppLog.elapsedMs(since: start))")
         return summary
     }
 
     /// Generates and replaces `.ai` chapters while preserving existing `.manual` chapters.
-    public func generateChapters(video: VideoItem, cues: [SubtitleCue], language: String, references: [ReferenceMaterial] = [], onProgress: @escaping @Sendable (Double, String) -> Void = { _, _ in }) async throws -> [Chapter] {
+    /// `customInstructions` are appended to every chaptering prompt (single, map, and reduce passes).
+    public func generateChapters(video: VideoItem, cues: [SubtitleCue], language: String, references: [ReferenceMaterial] = [], customInstructions: String = "", onProgress: @escaping @Sendable (Double, String) -> Void = { _, _ in }) async throws -> [Chapter] {
         guard !cues.isEmpty else { throw LLMError.emptyTranscript }
+        let start = ContinuousClock.now
         let sortedCues = cues.sortedByTimeline(), cueBySeq = Self.buildCueMap(sortedCues)
         let durationMs = resolveDurationMs(video: video, cues: sortedCues), lang = Self.languageInstruction(for: language)
+        let instructionBlock = Self.customInstructionBlock(customInstructions)
         let chunks = TranscriptChunker.chunkPreSortedForChaptering(
             sortedCues: sortedCues,
             maxCharactersPerChunk: chapterMaxCharactersPerChunk,
@@ -107,6 +113,7 @@ public actor VideoAnalysisPipeline {
         )
         let refContext = ReferenceContextBuilder.buildContext(from: references, query: nil, maxCharacters: referenceMaxCharacters)
         let refBudget = min(referenceMaxCharacters, 3_000)
+        AppLog.ai.info("Starting chapter generation video=\(video.id.uuidString) cues=\(sortedCues.count) chunks=\(chunks.count) concurrency=\(maxConcurrentRequests) model=\(modelName)")
         onProgress(0.08, "Preparing transcript for chaptering...")
 
         let rawChapters: [ChapterCandidateJSON]
@@ -114,7 +121,7 @@ public actor VideoAnalysisPipeline {
             try Task.checkCancellation(); onProgress(0.35, "Generating chapters...")
             let refBlock = refContext.isEmpty ? "" : "\nAttached reference materials (use for topic names and terminology; every `cue_seq` MUST still be an exact `#seq` from the video transcript):\n\(refContext)\n"
             rawChapters = try await completeJSON(ChaptersEnvelopeJSON.self, system: Self.chaptersSystemPrompt(lang, consolidate: false),
-                user: Self.promptHeader(title: video.title, durationMs: durationMs) + refBlock + "\nCreate 3-12 sequential chapters covering the video from start to finish.\nTranscript:\n\(chunks[0].formattedText)").chapters
+                user: Self.promptHeader(title: video.title, durationMs: durationMs) + refBlock + instructionBlock + "\nCreate sequential chapters covering the video from start to finish; use as many chapters as the content genuinely warrants.\nTranscript:\n\(chunks[0].formattedText)").chapters
         } else {
             let totalChunks = chunks.count
             let initialLabel = maxConcurrentRequests > 1 ? "Detecting chapters across \(totalChunks) parts..." : "Detecting chapters in part 1/\(totalChunks)..."
@@ -138,18 +145,20 @@ public actor VideoAnalysisPipeline {
                 let envelope = try await self.completeJSON(
                     ChaptersEnvelopeJSON.self,
                     system: mapSystem,
-                    user: "Video title: \(videoTitle)\nSegment \(idx + 1) of \(totalChunks)\n\(refBlock)\nIdentify 2-5 major topic transitions in this segment.\(continuationNote)\n\(chunk.formattedText)"
+                    user: "Video title: \(videoTitle)\nSegment \(idx + 1) of \(totalChunks)\n\(refBlock)\(instructionBlock)\nIdentify the major topic transitions in this segment.\(continuationNote)\n\(chunk.formattedText)"
                 )
                 return envelope.chapters
             }
 
             let candidates = perChunkCandidates.flatMap { $0 }
             if Self.shouldSkipChapterReduce(chunks: chunks, perChunkCandidates: perChunkCandidates, cueBySeq: cueBySeq, effectiveDurationMs: durationMs) {
+                AppLog.ai.debug("Skipped chapter reduce pass (candidates=\(candidates.count))")
                 rawChapters = candidates
             } else {
+                AppLog.ai.debug("Running chapter reduce pass (candidates=\(candidates.count))")
                 try Task.checkCancellation(); onProgress(0.75, "Consolidating chapter timeline...")
                 rawChapters = try await completeJSON(ChaptersEnvelopeJSON.self, system: Self.chaptersSystemPrompt(lang, consolidate: true),
-                    user: Self.reduceChaptersUserPrompt(title: video.title, durationMs: durationMs, candidates: candidates, cueBySeq: cueBySeq, referenceContext: refContext)).chapters
+                    user: Self.reduceChaptersUserPrompt(title: video.title, durationMs: durationMs, candidates: candidates, cueBySeq: cueBySeq, referenceContext: refContext, customInstructions: customInstructions)).chapters
             }
         }
 
@@ -159,15 +168,18 @@ public actor VideoAnalysisPipeline {
         try await analysisRepository.replaceChapters(videoId: video.id, source: .ai, chapters: normalized)
         let persisted = try await analysisRepository.fetchChapters(videoId: video.id)
         onProgress(1.0, "Chapters ready")
+        AppLog.ai.info("Chapter generation completed video=\(video.id.uuidString) totalChapters=\(persisted.count) elapsedMs=\(AppLog.elapsedMs(since: start))")
         return persisted
     }
 
     /// Writes a detailed summary into each targeted chapter (`chapterId == nil` covers all).
     public func generateChapterSummaries(video: VideoItem, chapters: [Chapter], cues: [SubtitleCue], language: String, chapterId: UUID? = nil, references: [ReferenceMaterial] = [], onProgress: @escaping @Sendable (Double, String) -> Void = { _, _ in }) async throws -> [Chapter] {
         guard !cues.isEmpty else { throw LLMError.emptyTranscript }
+        let start = ContinuousClock.now
         let ordered = chapters.sortedByTimeline(), targets = chapterId.map { id in ordered.filter { $0.id == id } } ?? ordered
         guard !targets.isEmpty else { throw LLMError.noChapters }
         let sortedCues = cues.sortedByTimeline(), lang = Self.languageInstruction(for: language)
+        AppLog.ai.info("Starting chapter summaries video=\(video.id.uuidString) targets=\(targets.count) model=\(modelName)")
 
         onProgress(0.08, targets.count == 1 ? "Summarizing chapter 1/1..." : "Summarizing \(targets.count) chapters...")
         let videoTitle = video.title
@@ -194,6 +206,7 @@ public actor VideoAnalysisPipeline {
         onProgress(0.96, "Saving chapter summaries...")
         let persisted = try await analysisRepository.fetchChapters(videoId: video.id)
         onProgress(1.0, "Chapter summaries ready")
+        AppLog.ai.info("Chapter summaries completed video=\(video.id.uuidString) updated=\(wroteFlags.filter { $0 }.count)/\(targets.count) elapsedMs=\(AppLog.elapsedMs(since: start))")
         return persisted
     }
 
@@ -202,10 +215,12 @@ public actor VideoAnalysisPipeline {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw LLMError.emptyQuestion }
         guard !cues.isEmpty else { throw LLMError.emptyTranscript }
+        let start = ContinuousClock.now
         let sortedCues = cues.sortedByTimeline(), cueBySeq = Self.buildCueMap(sortedCues)
         let durationMs = resolveDurationMs(video: video, cues: sortedCues), sortedChapters = chapters.sortedByTimeline()
         let selected = Self.selectCuesForQuestion(question: trimmed, cues: sortedCues, chapters: sortedChapters, focusMs: focusMs, maxCharacters: maxCharactersPerChunk)
         let refContext = ReferenceContextBuilder.buildContext(from: references, query: trimmed, maxCharacters: referenceMaxCharacters)
+        AppLog.ai.info("Starting Q&A request video=\(video.id.uuidString) totalCues=\(sortedCues.count) selectedCues=\(selected.count) refs=\(references.count) model=\(modelName)")
         let payload = try await completeJSON(QAJSON.self, system: Self.qaSystemPrompt(Self.languageInstruction(for: language), hasReferences: !refContext.isEmpty),
             user: Self.qaUserPrompt(title: video.title, durationMs: durationMs, question: trimmed, chapters: sortedChapters, priorExchanges: priorExchanges,
                 referenceContext: refContext, transcript: selected.map(TranscriptChunker.formatLine).joined(separator: "\n")))
@@ -216,6 +231,7 @@ public actor VideoAnalysisPipeline {
             return VideoQACitation(cueSeq: item.cueSeq, startMs: Self.clampMs(rawMs, durationMs: durationMs), quote: item.quote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         }
         let answer = payload.answerMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        AppLog.ai.info("Q&A completed video=\(video.id.uuidString) citations=\(citations.count) elapsedMs=\(AppLog.elapsedMs(since: start))")
         return VideoQAExchange(question: trimmed, answerMarkdown: answer.isEmpty ? "No answer generated." : answer, citations: citations)
     }
 
@@ -229,6 +245,7 @@ public actor VideoAnalysisPipeline {
         onProgress: @escaping @Sendable (Double, String) -> Void = { _, _ in }
     ) async throws -> SubtitleCalibrationResult {
         guard !cues.isEmpty else { throw LLMError.emptyTranscript }
+        let start = ContinuousClock.now
         let sortedCues = cues.sortedByTimeline()
         let lang = Self.languageInstruction(for: language)
         onProgress(0.05, "正在准备字幕校准分片...")
@@ -261,6 +278,7 @@ public actor VideoAnalysisPipeline {
         let refBudget = min(referenceMaxCharacters, 4_000)
         let videoTitle = video.title
         let totalChunks = chunks.count
+        AppLog.ai.info("Starting subtitle calibration video=\(video.id.uuidString) cues=\(sortedCues.count) chunks=\(totalChunks) refs=\(references.count) model=\(modelName)")
         onProgress(0.10, totalChunks > 1 ? "正在并行校准字幕 (0/\(totalChunks))..." : "正在校准字幕...")
 
         let perChunkMaps: [[Int: String]] = try await Self.mapConcurrently(
@@ -329,6 +347,7 @@ public actor VideoAnalysisPipeline {
             try await subtitleRepository.updateCuesText(dbUpdates)
         }
         onProgress(1.0, "字幕校准完成")
+        AppLog.ai.info("Subtitle calibration completed video=\(video.id.uuidString) corrected=\(correctedCount)/\(updatedCues.count) elapsedMs=\(AppLog.elapsedMs(since: start))")
         return SubtitleCalibrationResult(updatedCues: updatedCues, correctedCount: correctedCount)
     }
 
@@ -423,13 +442,20 @@ public actor VideoAnalysisPipeline {
             } catch let error as LLMError {
                 lastError = error
                 switch error {
-                case .decodingFailed, .invalidResponse: budget = max((budget ?? 4096) * 2, 8192)
+                case .decodingFailed, .invalidResponse:
+                    let nextBudget = max((budget ?? 4096) * 2, 8192)
+                    AppLog.ai.warning("LLM JSON attempt \(attempt + 1)/3 failed (\(AppLog.truncate(error.localizedDescription))); nextMaxTokens=\(nextBudget)")
+                    budget = nextBudget
                 case .httpError(let status, _) where status == 429 || status >= 500:
+                    AppLog.ai.warning("LLM transient HTTP \(status) on attempt \(attempt + 1)/3")
                     if attempt < 2 { try await Task.sleep(for: .milliseconds(attempt == 0 ? 250 : 750)) }
-                default: throw error
+                default:
+                    AppLog.ai.error("LLM request failed without retry: \(AppLog.truncate(error.localizedDescription))")
+                    throw error
                 }
             }
         }
+        AppLog.ai.error("LLM JSON completion exhausted 3 attempts: \(AppLog.truncate(lastError.localizedDescription))")
         throw lastError
     }
 
@@ -561,7 +587,8 @@ public actor VideoAnalysisPipeline {
             cueBySeq: cueBySeq,
             effectiveDurationMs: effectiveDurationMs
         )
-        guard (1...14).contains(normalized.count) else { return false }
+        // Chapter count is intentionally uncapped: only seam collisions and duplicate titles force a reduce pass.
+        guard !normalized.isEmpty else { return false }
 
         let titles = normalized.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         return Set(titles).count == titles.count
@@ -621,15 +648,24 @@ public actor VideoAnalysisPipeline {
     }
 
     private nonisolated static func chaptersMapSystemPrompt(_ lang: String) -> String {
-        "You divide a transcript segment into major logical chapters aligned with topic transitions. Write titles and summaries in \(lang).\nRespond ONLY with compact JSON (no markdown fences or commentary):\n{\"chapters\":[{\"title\":\"Concise title (2-6 words)\",\"summary\":\"Brief phrase (<=12 words)\",\"cue_seq\":1}]}\nIdentify only 2-5 major topic transitions. Every `cue_seq` MUST be an exact `#seq` from this segment."
+        "You divide a transcript segment into major logical chapters aligned with topic transitions. Write titles and summaries in \(lang).\nRespond ONLY with compact JSON (no markdown fences or commentary):\n{\"chapters\":[{\"title\":\"Concise title (2-6 words)\",\"summary\":\"Brief phrase (<=12 words)\",\"cue_seq\":1}]}\nIdentify the major topic transitions (do not invent minor ones). Every `cue_seq` MUST be an exact `#seq` from this segment."
     }
 
-    private static func reduceChaptersUserPrompt(title: String, durationMs: Int64, candidates: [ChapterCandidateJSON], cueBySeq: [Int: SubtitleCue], referenceContext: String = "") -> String {
+    private static func reduceChaptersUserPrompt(title: String, durationMs: Int64, candidates: [ChapterCandidateJSON], cueBySeq: [Int: SubtitleCue], referenceContext: String = "", customInstructions: String = "") -> String {
         let lines = candidates.map { c in
             "- [\(c.cueSeq.map { "#\($0)" } ?? "unknown") \(c.cueSeq.flatMap { cueBySeq[$0]?.startMs }.map(TimestampFormatter.formatDisplay) ?? "")] \(c.title) — \(c.summary ?? "")"
         }.joined(separator: "\n")
         let refBlock = referenceContext.isEmpty ? "" : "\nAttached reference materials:\n\(referenceContext)\n"
-        return promptHeader(title: title, durationMs: durationMs) + refBlock + "\nMerge overlapping or overly granular boundaries into 4-14 cohesive chapters keeping valid `cue_seq` numbers:\n\(lines)"
+        return promptHeader(title: title, durationMs: durationMs) + refBlock + customInstructionBlock(customInstructions) + "\nMerge overlapping or overly granular boundaries into cohesive chapters (keep the granularity the content warrants) keeping valid `cue_seq` numbers:\n\(lines)"
+    }
+
+    /// Wraps user-supplied chaptering instructions into a prompt block; empty when no usable text remains.
+    /// JSON schema and `cue_seq` grounding rules always take precedence over user instructions.
+    internal static func customInstructionBlock(_ instructions: String) -> String {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let capped = trimmed.count > 2_000 ? String(trimmed.prefix(2_000)) : trimmed
+        return "\nAdditional user instructions for chaptering (follow them where possible; the JSON schema and `cue_seq` grounding rules always take precedence):\n\(capped)\n"
     }
 
     private static func chapterSummarySystemPrompt(_ lang: String) -> String {

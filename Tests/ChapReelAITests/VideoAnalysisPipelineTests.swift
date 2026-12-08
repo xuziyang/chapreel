@@ -433,6 +433,71 @@ struct VideoAnalysisPipelineTests {
         #expect(try JSONDecoder().decode(LLMConfiguration.self, from: legacy).contextWindowTokens == nil)
     }
 
+    @Test("Custom chaptering instructions wrap, trim, and cap at 2000 characters")
+    func customInstructionBlockFormatting() {
+        #expect(VideoAnalysisPipeline.customInstructionBlock("") == "")
+        #expect(VideoAnalysisPipeline.customInstructionBlock("   \n  ") == "")
+        let block = VideoAnalysisPipeline.customInstructionBlock("  按技术主题划分  ")
+        #expect(block.contains("Additional user instructions for chaptering"))
+        #expect(block.contains("按技术主题划分"))
+        #expect(VideoAnalysisPipeline.customInstructionBlock(String(repeating: "a", count: 5_000)).count < 2_200)
+    }
+
+    @Test("Single-chunk generateChapters injects custom instructions into the prompt")
+    func singleChunkChaptersInjectCustomInstructions() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 4, durationMs: 90_000)
+
+        let aiChaptersJSON = #"{"chapters":[{"title":"Introduction","summary":"Opening","cue_seq":1},{"title":"Wrap Up","summary":"Final thoughts","cue_seq":4}]}"#
+        let provider = StubLLMProvider(responses: [aiChaptersJSON])
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "qwen2.5:14b"
+        )
+
+        _ = try await pipeline.generateChapters(
+            video: video, cues: cues, language: "en",
+            customInstructions: "按技术主题划分，标题使用英文"
+        )
+        let received = await provider.receivedRequests
+        #expect(received.count == 1)
+        let prompt = received[0].userPrompt
+        #expect(prompt.contains("Additional user instructions for chaptering"))
+        #expect(prompt.contains("按技术主题划分，标题使用英文"))
+        // Instructions land before the transcript block so they carry more weight.
+        try #require(prompt.contains("按技术主题划分") && prompt.contains("Transcript:"))
+        let instructionIdx = prompt.firstIndex(of: "按") ?? prompt.startIndex
+        #expect(prompt[..<instructionIdx].contains("Transcript:") == false)
+    }
+
+    @Test("Multi-chunk generateChapters injects custom instructions into every map and reduce pass")
+    func multiChunkChaptersInjectCustomInstructions() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 16, durationMs: 360_000)
+        let chunks = TranscriptChunker.chunkForChaptering(cues: cues, maxCharactersPerChunk: 400, overlapBlockCount: 1)
+        #expect(chunks.count >= 4)
+
+        let instructions = "Focus on architecture topics; titles in English."
+        let provider = ConcurrentStubLLMProvider(delayMs: 10) { request in
+            // Every map (and, if reached, reduce) pass must carry the user's instructions.
+            #expect(request.userPrompt.contains("Additional user instructions for chaptering"))
+            #expect(request.userPrompt.contains(instructions))
+            return #"{"chapters":[{"title":"Topic Block","summary":"s","cue_seq":1}]}"#
+        }
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "gpt-4o-mini",
+            chapterMaxCharactersPerChunk: 400,
+            maxConcurrentRequests: 2
+        )
+
+        _ = try await pipeline.generateChapters(video: video, cues: cues, language: "en", customInstructions: instructions)
+    }
+
     @Test("Multi-chunk generateChapters runs Map concurrently and skips Reduce when candidates are clean")
     func multiChunkChaptersConcurrentAndSkipsReduce() async throws {
         let db = try AppDatabase.inMemory()
@@ -473,6 +538,45 @@ struct VideoAnalysisPipelineTests {
         #expect(stats.maxInFlight >= 2) // Ran concurrently!
         #expect(chapters.map(\.title) == ["Opening Setup", "Core Concepts", "Deep Architecture", "Final Takeaways"])
         #expect(chapters.map(\.seq) == [1, 2, 3, 4])
+    }
+
+    @Test("Chapter count is uncapped: >14 clean map candidates still skip Reduce")
+    func moreThanFourteenCleanCandidatesSkipReduce() async throws {
+        let db = try AppDatabase.inMemory()
+        let analysisRepo = GRDBAnalysisRepository(database: db)
+        let (video, cues) = try await seedVideoAndCues(database: db, cueCount: 40, durationMs: 720_000)
+        let chunks = TranscriptChunker.chunkForChaptering(cues: cues, maxCharactersPerChunk: 400, overlapBlockCount: 1)
+        #expect(chunks.count >= 6)
+
+        // Each segment reports every cue from its middle onward: no seam collisions, unique
+        // titles, >14 total candidates — previously that count alone forced a Reduce pass.
+        let provider = ConcurrentStubLLMProvider(delayMs: 10) { request in
+            guard let marker = request.userPrompt.range(of: "Segment "),
+                  let numberEnd = request.userPrompt[marker.upperBound...].firstIndex(where: { !$0.isNumber }),
+                  let segmentIndex = Int(request.userPrompt[marker.upperBound..<numberEnd]),
+                  (1...chunks.count).contains(segmentIndex) else {
+                return #"{"chapters":[]}"#
+            }
+            let keptCues = chunks[segmentIndex - 1].cues.dropFirst(2)
+            let items = keptCues.map { cue in
+                #"{"title":"Topic Cue \#(cue.seq)","summary":"Transition","cue_seq":\#(cue.seq)}"#
+            }.joined(separator: ",")
+            return #"{"chapters":[\#(items)]}"#
+        }
+
+        let pipeline = VideoAnalysisPipeline(
+            provider: provider,
+            analysisRepository: analysisRepo,
+            modelName: "gpt-4o-mini",
+            chapterMaxCharactersPerChunk: 400,
+            maxConcurrentRequests: 4
+        )
+
+        let chapters = try await pipeline.generateChapters(video: video, cues: cues, language: "en")
+        let stats = await provider.stats()
+        #expect(stats.totalRequests == chunks.count) // No Reduce pass despite >14 chapters
+        #expect(chapters.count > 14)
+        #expect(Set(chapters.map(\.title)).count == chapters.count)
     }
 
     @Test("Multi-chunk generateChapters runs Reduce when seam collisions or duplicate titles occur")
